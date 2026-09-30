@@ -47,6 +47,7 @@ class MicStream:
         self.last_callback = 0.0
         self.callbacks = 0
         self._peak = 0.0
+        self.level = 0.0  # smoothed input level 0..1 (for UI meters)
 
     # -- lifecycle -----------------------------------------------------------------------------
     def start(self) -> None:
@@ -157,6 +158,7 @@ class MicStream:
         self.callbacks += 1
         peak = float(np.abs(block).max()) if block.size else 0.0
         self._peak = max(self._peak, peak)
+        self.level = max(peak, self.level * 0.85)  # fast attack, slow release
         if self._resampler is not None:
             block = self._resampler.process(block)
         try:

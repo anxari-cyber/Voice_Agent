@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voiceai-agent"
 version = "0.1.0"
-description = "Local voice-controlled software agent for Windows"
+description = "Nexa - a private, local, low-latency voice assistant for Windows"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "httpx>=0.27.0",
@@ -24,6 +24,9 @@ dependencies = [
     "num2words>=0.5",  # WER text normalisation (metrics/wer.py)
     # Ask Windows for the current default mic/speaker (automatic device selection, hot-plug)
     "pycaw>=20240316; sys_platform == 'win32'",
+    # Nexa desktop window (Edge WebView2 on Windows) and its local server
+    "pywebview>=5.0",
+    "websockets>=13.0",
 ]
 
 [project.optional-dependencies]
@@ -44,11 +47,15 @@ dev = [
 [project.scripts]
 voiceai = "app.main:main"
 
+[project.gui-scripts]
+nexa = "app.desktop:main"
+
 [tool.setuptools.packages.find]
-include = ["app*", "agent*", "config*", "metrics*", "models*", "pipeline*", "progress*", "security*", "tools*", "voice*"]
+include = ["app*", "agent*", "config*", "metrics*", "models*", "pipeline*", "progress*", "security*", "tools*", "ui*", "voice*"]
 
 [tool.setuptools.package-data]
 voice = ["assets/*.onnx"]
+ui = ["web/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

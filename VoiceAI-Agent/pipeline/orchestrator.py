@@ -82,6 +82,7 @@ class AudioFrontEnd:
         self.ignored = 0
         self.listening = threading.Event()
         self.listening.set()
+        self.muted = False  # user pressed "mute": audio is ignored, nothing is heard
         self._stop = threading.Event()
         self._reset = threading.Event()
         self._thread: threading.Thread | None = None
@@ -138,6 +139,13 @@ class AudioFrontEnd:
                 pre_roll.clear()
                 gap, pending, shown = [], None, ""
                 speech_s = 0.0
+            if self.muted and block is not None:  # drop audio, forget any half-heard turn
+                if self.stt.active or pending:
+                    self.stt.cancel()
+                    gap, pending, shown, speech_s = [], None, "", 0.0
+                    self.vad.reset()
+                    vad_samples = origin = 0
+                continue
             if not self.listening.is_set() or block is None:
                 if block is not None:
                     pre_roll.append(block)
@@ -215,6 +223,7 @@ class TurnStats:
     commit: float = 0.0
     events: dict[str, float] = field(default_factory=dict)
     error: str = ""
+    interrupted: bool = False
     spoken_s: float = 0.0  # seconds of speech that reached the sound card
     speaker: str = ""  # which speaker it went to
 
@@ -280,6 +289,8 @@ class Orchestrator:
         self.turns: list[TurnStats] = []
         self._events: dict[str, float] = {}
         self._stop = asyncio.Event()
+        self._stream = None  # the LLM stream of the answer being given (for interrupt)
+        self._interrupted = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="respond")
         self.player.on_event = self._record
         self.worker = TTSWorker(tts, sink or player, on_event=self._record)
@@ -340,6 +351,24 @@ class Orchestrator:
         self.worker.cancel()
         self.player.stop()
 
+    def interrupt(self) -> None:
+        """Stop the current answer now (the "Stop" button). Safe from any thread."""
+        if self.state not in ("thinking", "speaking"):
+            return
+        self._interrupted = True
+        stream = self._stream
+        if stream is not None:
+            stream.cancel()
+        self.worker.cancel()
+        self.player.stop()
+
+    def new_conversation(self) -> None:
+        """Forget the conversation so far (the "New chat" button)."""
+        self.memory.clear()
+
+    def set_muted(self, muted: bool) -> None:
+        self.frontend.muted = muted
+
     def close(self) -> None:
         self.stop()
         self.worker.close()
@@ -357,6 +386,7 @@ class Orchestrator:
         chunker = self.chunker_factory()
         answer: list[str] = []
         stream = self.llm.stream(messages)
+        self._stream, self._interrupted = stream, False
         self.ui.agent_start()
         try:
             for delta in stream:
@@ -368,10 +398,13 @@ class Orchestrator:
                         self._set_state("speaking")
                     answer.append(delta.content)
                     self.ui.agent_delta(delta.content)
+                    if self._interrupted:
+                        break
                     for clause in chunker.feed(delta.content):
                         self.worker.submit(clause)
-            for clause in chunker.flush():
-                self.worker.submit(clause)
+            if not self._interrupted:
+                for clause in chunker.flush():
+                    self.worker.submit(clause)
             self._events["llm_done"] = time.perf_counter()
             if self.latency:
                 self.latency.mark("llm_done", at=self._events["llm_done"])
@@ -381,6 +414,8 @@ class Orchestrator:
         self.worker.wait_idle(60)
         self.player.wait_until_done()
         self.player.end_utterance()
+        self._stream = None
+        stats.interrupted = self._interrupted
         stats.answer = "".join(answer).strip()
         stats.events = dict(self._events)
         stats.spoken_s = self.player.played_samples / getattr(self.player, "sample_rate", 24_000)

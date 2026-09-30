@@ -14,3 +14,5 @@ models/*
 *.egg-info/
 # Voice recordings for the WER test (personal data)
 bench/data/commands/
+# Personal UI settings (voice, speed, theme)
+config/ui_settings.json

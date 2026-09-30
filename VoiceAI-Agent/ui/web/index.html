@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; connect-src 'self' ws://127.0.0.1:*; img-src 'self' data:; style-src 'self'; script-src 'self'">
+  <title>Nexa</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Loading screen -->
+  <section id="loading" class="loading" aria-live="polite">
+    <div class="loading-card">
+      <img class="brand-mark big" src="icon.svg" alt="">
+      <h1>Nexa</h1>
+      <p class="muted">Your private voice assistant. Everything runs on this PC.</p>
+      <ul id="steps" class="steps"></ul>
+      <div id="load-error" class="error-card hidden">
+        <strong>Nexa couldn't start</strong>
+        <p id="load-error-text"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main app -->
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-mark" src="icon.svg" alt="">
+        <span class="brand-name">Nexa</span>
+        <span class="pill"><span class="dot ok"></span>Local · Offline</span>
+      </div>
+      <div class="topbar-right">
+        <span class="chip" id="mic-chip" title="Microphone">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
+          <span id="mic-name">No microphone</span>
+          <span class="meter"><span id="mic-meter"></span></span>
+        </span>
+        <span class="chip" id="speaker-chip" title="Speaker">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4Zm12.5 3a4.5 4.5 0 0 0-2.5-4.03v8.05A4.5 4.5 0 0 0 16.5 12Z"/></svg>
+          <span id="speaker-name">No speaker</span>
+        </span>
+        <span class="chip latency hidden" id="latency-chip" title=""></span>
+        <button class="icon-btn" id="settings-btn" title="Settings" aria-label="Settings">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1L11 21h4l.4-2.9c.6-.3 1.2-.6 1.7-1l2.5 1 2-3.5-2.2-1.6ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main">
+      <section class="stage">
+        <div class="orb-wrap">
+          <div id="orb" class="orb state-listening">
+            <div class="orb-glow"></div>
+            <div class="orb-ring"></div>
+            <div class="orb-core"></div>
+          </div>
+        </div>
+        <div id="status" class="status">Listening</div>
+        <p id="caption" class="caption muted">Just start talking.</p>
+      </section>
+
+      <aside class="conversation">
+        <div class="conversation-head">
+          <span>Conversation</span>
+          <span class="muted small" id="turn-count"></span>
+        </div>
+        <div id="history" class="history">
+          <div id="empty" class="empty muted">
+            <p>No messages yet.</p>
+            <p class="small">Say something like <em>"What can you help me with?"</em></p>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="controls">
+      <button class="ctl" id="mute-btn" title="Mute microphone (M)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
+        <span>Mute</span>
+      </button>
+      <button class="ctl primary" id="stop-btn" title="Stop speaking (Esc)" disabled>
+        <svg class="ico" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        <span>Stop</span>
+      </button>
+      <button class="ctl" id="new-btn" title="New conversation (Ctrl+N)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z"/></svg>
+        <span>New chat</span>
+      </button>
+    </footer>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+  </div>
+
+  <!-- Settings drawer -->
+  <div id="scrim" class="scrim hidden"></div>
+  <aside id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h2>Settings</h2>
+      <button class="icon-btn" id="close-settings" aria-label="Close">
+        <svg class="ico" viewBox="0 0 24 24"><path d="m6.4 5 5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4 6.4 5Z"/></svg>
+      </button>
+    </div>
+    <div class="field">
+      <label for="voice">Voice</label>
+      <select id="voice"></select>
+    </div>
+    <div class="field">
+      <label for="speed">Speaking speed <span id="speed-value" class="value"></span></label>
+      <input id="speed" type="range" min="0.7" max="1.4" step="0.05">
+    </div>
+    <div class="field">
+      <label for="silence">Wait after you stop talking <span id="silence-value" class="value"></span></label>
+      <input id="silence" type="range" min="400" max="1600" step="50">
+      <p class="hint">Shorter answers faster; longer lets you pause mid-sentence.</p>
+    </div>
+    <div class="field">
+      <label>Theme</label>
+      <div class="segmented" role="radiogroup">
+        <button data-theme-choice="dark">Dark</button>
+        <button data-theme-choice="light">Light</button>
+      </div>
+    </div>
+    <div class="about muted small">
+      <p><strong>Nexa</strong> · runs 100% locally</p>
+      <p>Speech: Parakeet · Brain: Qwen3-4B · Voice: Kokoro</p>
+      <p>Shortcuts: <kbd>M</kbd> mute · <kbd>Esc</kbd> stop · <kbd>Ctrl</kbd>+<kbd>N</kbd> new chat</p>
+    </div>
+  </aside>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -418,3 +418,14 @@ Scripted conversation (`bench/conversation_test.py`): the real pipeline (VAD, Pa
 - **CUDA graphs / torch.compile:** not tried. Kokoro's inputs change length every clause, and `torch.compile` needs Triton, which has no official Windows build. Stays optional R&D.
 - **The LLM header timeout (2 s) + one retry** is in place. No stall happened in these 72 turns.
 - **Bug found by this test:** VAD positions restart at every resume, but the stream counter didn't, so speech-end times drifted by the whole answer length from turn 2 on (e.g. "STT 14 s"). Fixed (count in VAD coordinates), with a regression test.
+
+### R0 + C1 + B1 results (2026-09-30)
+
+| Step | Metric | Target | Measured |
+|---|---|---|---|
+| C1 | Identity questions answered as Nexa | all | ✅ 8/8 (never "Qwen" / "Alibaba") |
+| B1 | Speech end → first audio p50, 20 synthetic turns (BEFORE = old prompt + 6-word first phrase) | better | ✅ **1083 → 1026 ms** (−5%). TTS first audio 309 → 247 ms |
+| B1 | Same, p95 | — | 1123 → 1278 ms: one LLM first-token outlier (p95 66 → 294 ms), which B1 doesn't touch. Re-check in the next checkpoint |
+| R0 | Page file | fixed | C:\pagefile.sys 16–32 GB (was system-managed 6.7 GB); **effective after a restart** |
+| R0 | Voice LLM cold load | ≈ 9 s | ✅ **2.5 s** from C:\Ollama\Models (was 30.2 s from the D: HDD); big models linked to D: |
+| R0 | Low memory | clear message | ✅ benches stop with "Low memory: only 5.7 GB of 38.2 GB..." instead of crashing |

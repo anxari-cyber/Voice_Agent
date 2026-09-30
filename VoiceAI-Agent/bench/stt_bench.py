@@ -56,6 +56,11 @@ def main() -> None:
     parser.add_argument("--whisper", action="store_true", help="also score faster-whisper small.en")
     parser.add_argument("--show", action="store_true", help="print every transcript")
     args = parser.parse_args()
+    from config.settings import load_settings as _settings
+    from metrics.system_check import preflight
+
+    _s = _settings()
+    preflight(llm_url=_s.llm_url, keep_model=_s.llm_model)
     labels = args.labels
     if not labels and ROOT.exists():
         labels = sorted(p.name for p in ROOT.iterdir() if (p / "manifest.jsonl").exists())

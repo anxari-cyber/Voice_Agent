@@ -105,24 +105,29 @@ answer is finished (streaming per clause); most of the delay is the join wait.
 Wrong words come mostly from the mic (AirPods = Bluetooth call quality), plus noise, int8
 quantisation, cut sentences, and answering low-confidence transcripts.
 
-### Order (each step ends with a Checkpoint report, then stop)
+### Order (updated 2026-09-30 after the strength audit; each step ends with a Checkpoint report, then stop)
 
-| # | Step | What | Done when |
+Done: **C1** Nexa identity ✅ · **B1** 2–3 word first phrase ✅ (latency measured in the R0 checkpoint) · **A1** tools ✅ (`bench/record_commands.py` + the "keep my last 20 sentences" switch; the user records the AirPods baseline).
+Scorecard metrics M1–M11 are defined in `nexa_strength_audit.md` §1.
+
+| # | Step | What | Done when (metrics) |
 |---|---|---|---|
-| 1 | **C1** Nexa identity | System prompt: Nexa, a private voice assistant on this PC, never "I'm Qwen / Alibaba" | Asked "who are you / who made you", it answers as Nexa |
-| 2 | **B1** Short first phrase | First clause after 2–3 words | Lower "first token → sound"; no choppy start by ear |
-| 3 | **A1** Recording baseline | `bench/record_commands.py` (30 sentences per mic label) + a **diagnostics switch** that keeps the last 20 utterances with transcripts | The user records a baseline with AirPods; WER measured |
-| 4 | **B2 + A4** Speculative start + Smart Turn | Start LLM/TTS at the soft end but hold the audio; commit when Smart Turn says the sentence is complete (else wait ≤ 1.5–2 s); reopen and cancel if the user continues | p50 speech end → first audio **≤ 0.6 s**; 0 answers to half sentences in scripted tests |
-| 5 | **B-fill** Instant fillers | Pre-synthesised at startup in the same Kokoro voice ("Okay," / "Sure," / "Let me see,"); only **after commit**, only if the real answer isn't ready within ~0.3 s, never before questions where it sounds odd, varied, and the LLM is told a filler was already said; same player queue, loudness-matched, no gap or volume jump | Perceived response (speech end → first sound, filler or answer) **~0.25–0.3 s**, logged separately from the real-answer time |
-| 6 | **A2** STT bake-off (after the new mic) | On the user's recordings: Parakeet v2 int8 (now) / v2 fp32 / v3 / Whisper large-v3-turbo | Best WER with final ≤ 150 ms, chosen by numbers |
-| 7 | **A5** Confidence | First confirm per-token confidence from onnx-asr (`logprobs` in its timestamped result). Ask "Sorry, could you repeat that?" only when confidence is low **and** it affects several words; at most once every few turns | Fewer wrong-word answers, rarely asks to repeat |
-| 8 | **B4** Barge-in (Step 2.2) | Talk while Nexa talks → it stops and listens. **Headphones required** in the desktop app (no echo cancellation yet); WebRTC AEC = R&D | Stop < 150 ms, 0 self-interruptions with headphones |
-| 9 | **Phase D** Usable everywhere | = original Phase 3 + Step 4.1: Session/SessionManager, Realtime WebSocket server (OpenAI Realtime event subset), web client (browser echo cancellation gives barge-in on speakers) | The user's main goal. Done-when as in Steps 3.1–3.3 and 4.1 |
-| 10 | **C2** Brain bake-off | Qwen3-4B (now) vs Qwen3.5-9B / Qwen3-8B on 30 real prompts; optional router (4B chat, bigger model for hard questions). Measured **after B2** | A bigger model is allowed only if speech end → first audio stays **≤ ~0.6 s** and VRAM fits next to Kokoro |
-| 11 | **A3** Noise suppression (switch) | DeepFilterNet3; first check its numpy < 2 pin against our numpy 2 → prefer an ONNX build, or RNNoise | Kept on only if WER improves |
-| 12 | **C3 / C4** Tools and memory | Time/date, calculator, notes/reminders, files in a chosen folder, optional local web search; long-term memory | As in Steps 4.2 and 4.5 |
+| **R0** | Memory hygiene | Fixed page file 16–32 GB on C: (elevated, one UAC click; effective after a restart). Voice LLM on the SSD (C:\Ollama\Models: voice models copied, big ones linked to D:). Startup unloads other Ollama models; startup and benches check commit headroom and stop with a clear message instead of crashing | Benches run with Nexa open (after restart); cold LLM load ≈ 9 s instead of ~30 s (M11) |
+| 1 | **B2 + A4** Speculation + Smart Turn | Start LLM/TTS at the soft end, hold the audio; commit when Smart Turn says complete (else wait ≤ 1.5–2 s); reopen and cancel if the user continues. Add `transformers` to pyproject (Whisper feature extractor) | M1 p50 **≤ 0.6 s** (p95 re-measured on real sessions); M4 cut-off < 2% |
+| 2 | Scorecard benches | Cut-off test (M4), false-interruption test on speakers (M6), recovery set (M7, IHBench ideas), **50-question quality/hallucination set (M8/M9) including the user's real use cases (Idara Al Khair questions)**. A bigger local model (e.g. `qwen3:14b`) may be the **judge, during benches only** | The benches exist and give baselines |
+| 3 | **AudioSource / AudioSink split + echo cancellation** | Plan Step 3.1 moved here. Echo cancellation lives in the **local** source/sink layer, not the core pipeline (the browser does AEC client-side in Phase D). WebRTC APM (`livekit` 1.1.20 Windows wheel, Apache-2.0): 10 ms frames; the **exact played audio** (what the sound card took) is the reverse stream; `set_stream_delay_ms` **measured from the real output latency**; tested on **laptop speakers and Bluetooth earbuds** | M6 = 0 in 5 min on speakers |
+| 4 | **B4** Barge-in + backchannel filter | Stop audio + cancel LLM/TTS + truncate memory; "mm-hmm/okay" doesn't stop it for good; tested on laptop speakers without headphones | M5 < 150 ms, M6 = 0, M7 > 90% |
+| 5 | **A2 → A5 + hot-words** | Bake-off on the user's recordings: Parakeet v2 int8 / v2 fp32 / v3 / Whisper large-v3-turbo / Qwen3-ASR-0.6B (Apache-2.0; Urdu to be confirmed). A5: confirm onnx-asr `logprobs`, ask to repeat only on low confidence over several words, capped. Hot-words: Nexa, Idara Al Khair, names. Mic warnings (too quiet, clipping, Bluetooth call quality) | M3 < 5% (8% minimum) with a decent mic |
+| 6 | **B-fill** Fillers | Pre-synthesised at startup, same voice, loudness-matched, same queue; only after commit and only if the answer isn't ready in ~0.3 s; varied; the LLM is told a filler was said | M2 ~0.25–0.3 s, logged next to M1 |
+| 7 | **C3 → RAG → C4** | Tools (time/date, calculator, notes/reminders, files in a chosen folder, optional local search) with permission levels; RAG as a tool (local embeddings on CPU); long-term memory; a dynamic context block (time/date) in the **user** turn, never in the system prompt | M8 > 85%, M9 < 2% |
+| 8 | **C2** Brain router | Qwen3-4B answers instantly; hard questions go to a bigger model (with "Let me think…") | Only if M1 holds and VRAM fits next to Kokoro |
+| 9 | **Phase D** Usable everywhere | Sessions + Realtime WebSocket server + browser client (browser AEC) + auth + embeddable widget | Steps 3.2–3.3 and 4.1 done-when |
+| 10 | Watchdog + soak | Auto-restart of failed components; 2-hour scripted soak | M11: 0 crashes in 2 h |
+| 11 | Polish | Pronunciation lexicon, Urdu mode (if Qwen3-ASR covers it; Kokoro Hindi voices), "delete my data", a visible logging indicator, voice MOS rating | M10 ≥ 4.0 |
 
-A6 (mic quality hints in the UI) is folded into A1/A2.
+**Listening modes instead of a wake word:** openWakeWord's pre-trained models are CC BY-NC-SA (non-commercial), so there is no wake word. The UI gets a **"Tap to talk"** button and an **"Always listening"** toggle (step 4, with barge-in).
+**Dropped after verification:** Chatterbox (MIT, but needs 5–7 GB VRAM: doesn't fit next to the LLM on 8 GB).
+Already done and kept in the soak test: automatic device picking, probing and hot-plug; the mic level meter.
 
 ### Regression check in every checkpoint (automatic)
 

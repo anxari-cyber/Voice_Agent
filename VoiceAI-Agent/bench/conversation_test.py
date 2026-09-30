@@ -127,6 +127,11 @@ def main() -> None:
     parser.add_argument("--play", action="store_true")
     parser.add_argument("--label", default="")
     args = parser.parse_args()
+    from config.settings import load_settings as _settings
+    from metrics.system_check import preflight
+
+    _s = _settings()
+    preflight(llm_url=_s.llm_url, keep_model=_s.llm_model)
     settings = load_settings()
     commands = load_commands(Path("bench/data/commands") / args.folder)
 

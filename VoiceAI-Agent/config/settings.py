@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     llm_num_ctx: int = 4096
     llm_max_tokens: int = 200
     system_prompt_file: Path = Path("config/system_prompt.md")
+    llm_unload_other_models: bool = True  # free VRAM/memory held by other Ollama models at startup
 
     # Speech-to-text.
     stt_engine: str = "parakeet"  # parakeet | whisper

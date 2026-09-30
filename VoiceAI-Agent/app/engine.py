@@ -69,6 +69,15 @@ def build_engine(
     settings = load_settings()
     started = time.perf_counter()
 
+    from metrics.system_check import memory_warning, unload_other_models
+
+    if settings.llm_unload_other_models:  # other models hold VRAM + memory the voice pipeline needs
+        for name in unload_other_models(settings.llm_url, keep=settings.llm_model):
+            log(f"Unloaded {name} from Ollama to free memory")
+    warning = memory_warning()
+    if warning:
+        log(warning)
+
     # Devices are chosen automatically (the Windows default, probed before use) and watched for
     # hot-plug. With no mic yet, the agent still starts and picks one up when it's connected.
     progress("devices", "active", "")

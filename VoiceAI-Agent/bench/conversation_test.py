@@ -242,8 +242,10 @@ def main() -> None:
           f"(reopen rate {orchestrator.spec_cancelled / max(1, orchestrator.spec_started):.0%}); "
           f"{len(spec_turns)}/{len(turns)} answers were prepared early; "
           f"TTS 1st audio during speculation p50 {pct(spec_tts, 50):.0f} ms, p95 {pct(spec_tts, 95):.0f} ms")
+    from metrics.wer import normalize  # "3.5" and "three point five" count the same
+
     cutoffs = [(said, t.user_text) for said, t in zip(said_texts, turns)
-               if len(t.user_text.split()) < 0.7 * len(said.split())]
+               if len(normalize(t.user_text).split()) < 0.7 * len(normalize(said).split())]
     print(f"  cut-offs (answered before the sentence was finished): {len(cutoffs)}/{len(turns)} "
           f"({len(cutoffs) / max(1, len(turns)):.0%})")
     for said, heard in cutoffs[:5]:

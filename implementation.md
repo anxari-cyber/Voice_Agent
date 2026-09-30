@@ -429,3 +429,21 @@ Scripted conversation (`bench/conversation_test.py`): the real pipeline (VAD, Pa
 | R0 | Page file | fixed | C:\pagefile.sys 16–32 GB (was system-managed 6.7 GB); **effective after a restart** |
 | R0 | Voice LLM cold load | ≈ 9 s | ✅ **2.5 s** from C:\Ollama\Models (was 30.2 s from the D: HDD); big models linked to D: |
 | R0 | Low memory | clear message | ✅ benches stop with "Low memory: only 5.7 GB of 38.2 GB..." instead of crashing |
+
+### B2 + A4 results: speculation + Smart Turn (2026-09-30)
+
+20 normal turns + 24 turns with an 800 ms pause inserted mid-sentence (at a word boundary), synthetic voice, speculation on, Smart Turn threshold 0.5.
+
+| Join window | M1 p50 / p95 (normal) | Pause test p50 | Reopen rate (normal / pause) | Cut-offs normal | Cut-offs 800 ms pause (M4) |
+|---|---|---|---|---|---|
+| before (no speculation, 700 ms) | 1026 / 1278 | — | — | — | — |
+| 700 ms | 726 / 952 | 720 | 5% / 31% | 0 of 20* | ❌ 8 of 24 (33%) |
+| **500 ms (chosen)** | **655 / 822** | 610 | 5% / 31% | 0 of 20* | ❌ 8 of 24 (33%) |
+| 400 ms | 639 / 944 | (stopped after 10 turns) | 5% / — | 0 of 20* | — |
+
+\* The metric showed 1 of 20 because "three point five" was transcribed as "3.5" (a false alarm). The counter normalises now.
+
+- **Speculation works:** 20/20 answers were prepared before the commit; audio is held until commit (test-guarded).
+- **GPU nudge at speech end** competed with speculation (TTS first audio 505 ms). The nudge now happens only at speech start: TTS first audio during speculation is **237–249 ms p50** (same as without speculation, 247 ms).
+- **p95 outliers explained:** every LLM first token > 200 ms was a **prompt-cache miss** (833–1663 tokens re-evaluated, 175–236 ms), sometimes with a cold GPU (last nudge 2.5–3.2 s earlier). No Ollama queueing, no contention.
+- **M4 fails:** when a mid-sentence pause is longer than the join window, Smart Turn called 8 of 24 unfinished sentences complete ("Fix the first", "Show me the last", "How many files?"). The join window can't fix this; better end-of-turn signals can.

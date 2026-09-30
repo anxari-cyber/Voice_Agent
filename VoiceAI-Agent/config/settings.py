@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     vad_start_ms: int = 64
     vad_end_ms: int = 200
     pre_roll_ms: int = 500
-    join_window_ms: int = 700
+    join_window_ms: int = 500  # silence before answering a complete sentence (sweep 2026-09-30)
     min_speech_ms: int = 350  # shorter turns (clicks, breaths, noise) are ignored
     save_utterances: bool = False  # diagnostics: keep the last 20 things you said (logs/utterances)
     bargein_min_ms: int = 160

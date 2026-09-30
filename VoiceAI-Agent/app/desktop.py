@@ -25,7 +25,7 @@ from ui.server import UIServer
 
 APP_NAME = "Nexa"
 SETTINGS_FILE = PROJECT_DIR / "config" / "ui_settings.json"
-DEFAULTS = {"speed": 1.0, "silence_ms": 700, "voice": "", "theme": "dark", "save_utterances": False}
+DEFAULTS = {"speed": 1.0, "silence_ms": 500, "voice": "", "theme": "dark", "save_utterances": False}
 LIMITS = {"speed": (0.7, 1.4), "silence_ms": (400, 1600)}
 
 

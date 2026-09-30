@@ -37,6 +37,8 @@ EVENTS = (
     "playback_start",
     "bargein_detected",
     "playback_stopped",
+    "llm_request",
+    "llm_slow",
 )
 _KNOWN = frozenset(EVENTS)
 _STOP = object()

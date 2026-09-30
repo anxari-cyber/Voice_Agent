@@ -35,6 +35,22 @@ class FinalText:
 
 
 @dataclass(frozen=True)
+class SoftEnd:
+    """The user paused (VAD end + final transcript). Speculation may start; nothing plays yet.
+
+    `speculate` is False for turns that will be ignored (noise, filler sounds).
+    `complete` / `probability` come from Smart Turn (None when it isn't used).
+    """
+
+    text: str
+    speech_end: float
+    final_ready: float
+    speculate: bool
+    complete: bool | None = None
+    probability: float | None = None
+
+
+@dataclass(frozen=True)
 class TurnReopen:
     """The user kept talking inside the join window: same turn continues."""
 

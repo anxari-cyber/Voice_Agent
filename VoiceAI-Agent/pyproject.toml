@@ -22,6 +22,7 @@ dependencies = [
     "torch>=2.8",
     "kokoro>=0.9.4",
     "num2words>=0.5",  # WER text normalisation (metrics/wer.py)
+    "transformers>=4.40",  # Whisper log-mel features for Smart Turn (voice/turn_detector.py)
     # Ask Windows for the current default mic/speaker (automatic device selection, hot-plug)
     "pycaw>=20240316; sys_platform == 'win32'",
     # Nexa desktop window (Edge WebView2 on Windows) and its local server

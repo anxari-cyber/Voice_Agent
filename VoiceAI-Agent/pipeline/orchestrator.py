@@ -8,8 +8,11 @@
 - The audio front-end is the only real-time part. It runs in its own thread, never waits on the
   models (partials run in the STT's own worker), and hands events to asyncio with
   call_soon_threadsafe. Audio callbacks only touch queues.
-- A turn commits once the join window (700 ms) passes in silence, as in Step 1.4. Speculative
-  starts (answering during the join window) are Step 1.6.
+- Turn-taking (plan B2 + A4): at the soft end (VAD silence + final transcript) Smart Turn judges
+  whether the sentence is complete. Complete -> commit after `join_window`; incomplete -> commit
+  after `max_wait` unless the user continues. Meanwhile the answer is already prepared
+  (speculation): LLM + TTS run, but the audio is held in an AudioGate and released only on
+  commit. If the user continues (reopen), the LLM stream, TTS and held audio are cancelled.
 - The GPU is woken at speech_start and speech_end (amendment #11), while the user talks.
 - No barge-in yet (Step 2.2): while the agent thinks and speaks the mic is not listened to, so
   its own voice can't start a turn. Listening resumes when the answer has finished playing.
@@ -37,11 +40,13 @@ from pipeline.chunker import ClauseChunker
 from pipeline.events import (
     FinalText,
     PartialText,
+    SoftEnd,
     SpeechEnd,
     SpeechStart,
     TurnCommit,
     TurnReopen,
 )
+from pipeline.gate import AudioGate, GateSwitch
 from pipeline.tts_worker import TTSWorker
 from pipeline.turn_filter import ignore_reason
 
@@ -62,6 +67,8 @@ class _Pending:
     speech_end: float
     final_ready: float
     speech_s: float = 0.0
+    complete: bool | None = None  # Smart Turn verdict (None = not used)
+    speculated: bool = False
 
 
 class AudioFrontEnd:
@@ -70,7 +77,7 @@ class AudioFrontEnd:
     def __init__(self, source: AudioSource, vad, stt, emit: Callable[[object], None] | None = None,
                  pre_roll_ms: int = 500, join_window_ms: int = 700, latency: LatencyLog | None = None,
                  min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None,
-                 utterance_log=None):
+                 utterance_log=None, turn_detector=None, max_wait_ms: int = 1600):
         self.source = source
         self.vad = vad
         self.stt = stt
@@ -82,6 +89,8 @@ class AudioFrontEnd:
         self.on_ignored = on_ignored or (lambda text, reason: None)
         self.ignored = 0
         self.utterance_log = utterance_log  # optional diagnostics (metrics/utterance_log.py)
+        self.turn_detector = turn_detector  # Smart Turn (voice/turn_detector.py) or None
+        self.max_wait = max_wait_ms / 1000  # cap when Smart Turn says "not finished"
         self.listening = threading.Event()
         self.listening.set()
         self.muted = False  # user pressed "mute": audio is ignored, nothing is heard
@@ -144,6 +153,8 @@ class AudioFrontEnd:
                 arrived, block = time.perf_counter(), None
             if self._reset.is_set():  # (re)start listening with a clean state
                 self._reset.clear()
+                if pending and pending.speculated:
+                    self.emit(TurnReopen(time.perf_counter()))  # drop the speculative answer
                 self.vad.reset()
                 vad_samples = origin = 0
                 self.stt.cancel()
@@ -152,6 +163,8 @@ class AudioFrontEnd:
                 speech_s = 0.0
             if self.muted and block is not None:  # drop audio, forget any half-heard turn
                 if self.stt.active or pending:
+                    if pending and pending.speculated:
+                        self.emit(TurnReopen(time.perf_counter()))
                     self.stt.cancel()
                     gap, pending, shown, speech_s = [], None, "", 0.0
                     self.vad.reset()
@@ -201,12 +214,25 @@ class AudioFrontEnd:
                     self._mark("stt_final", at=ready, mode=info.get("mode"))
                     self.emit(SpeechEnd(happened))
                     self.emit(FinalText(text, ready, info.get("ms", 0.0), info.get("mode", "")))
+                    speculate = ignore_reason(text, speech_s, self.min_speech_s) is None
+                    probability = None
+                    if speculate and self.turn_detector is not None:
+                        try:
+                            pending.complete, probability = self.turn_detector.is_complete(self.stt.audio())
+                        except Exception as error:  # noqa: BLE001 - never let it stop listening
+                            self.turn_detector = None  # fall back to the silence-only rule
+                            self.on_ignored("", f"Smart Turn failed ({error}); using the silence rule")
+                    pending.speculated = speculate
+                    self._mark("turn_soft_end", complete=pending.complete,
+                               probability=None if probability is None else round(probability, 3))
+                    self.emit(SoftEnd(text, happened, ready, speculate, pending.complete, probability))
 
             if self.stt.active and self.stt.partial_text != shown:
                 shown = self.stt.partial_text
                 self.emit(PartialText(shown))
 
-            if pending and arrived - pending.speech_end >= self.join_window:
+            wait = self.max_wait if pending and pending.complete is False else self.join_window
+            if pending and arrived - pending.speech_end >= wait:
                 reason = ignore_reason(pending.text, pending.speech_s, self.min_speech_s)
                 self._save_utterance(pending, reason)
                 if reason:  # noise / a filler sound: don't answer, keep listening
@@ -236,6 +262,7 @@ class TurnStats:
     events: dict[str, float] = field(default_factory=dict)
     error: str = ""
     interrupted: bool = False
+    speculative: bool = False  # the answer was prepared before the turn was committed
     spoken_s: float = 0.0  # seconds of speech that reached the sound card
     speaker: str = ""  # which speaker it went to
 
@@ -281,11 +308,27 @@ class ConsoleUI:
         print(f"   [spoke {stats.spoken_s:.1f} s on {stats.speaker or 'no speaker'}]", flush=True)
 
 
+@dataclass
+class _Answer:
+    """One answer being prepared (speculatively) or given."""
+
+    text: str
+    speech_end: float
+    final_ready: float
+    gate: AudioGate
+    speculative: bool
+    started: float
+    future: object = None
+    stream: object = None
+    commit: TurnCommit | None = None
+
+
 class Orchestrator:
     def __init__(self, frontend: AudioFrontEnd, llm, builder: PromptBuilder, memory: Memory,
                  tts, player, latency: LatencyLog | None = None, warmer=None, sink=None,
                  ui: ConsoleUI | None = None, chunker_factory: Callable[[], ClauseChunker] = ClauseChunker,
-                 on_state: Callable[[str], None] | None = None) -> None:
+                 on_state: Callable[[str], None] | None = None, speculate: bool = True,
+                 slow_token_ms: float = 200) -> None:
         self.frontend = frontend
         self.llm = llm
         self.builder = builder
@@ -297,15 +340,23 @@ class Orchestrator:
         self.ui = ui or ConsoleUI()
         self.chunker_factory = chunker_factory
         self.on_state = on_state or (lambda name: None)
+        self.speculate = speculate
+        self.slow_token_ms = slow_token_ms
         self.state = "listening"
         self.turns: list[TurnStats] = []
+        self.slow_tokens: list[dict] = []  # every LLM first token > slow_token_ms, with its cause
+        self.spec_started = 0
+        self.spec_cancelled = 0
         self._events: dict[str, float] = {}
         self._stop = asyncio.Event()
         self._stream = None  # the LLM stream of the answer being given (for interrupt)
         self._interrupted = False
+        self._answer: _Answer | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="respond")
+        self._out = sink or player  # where released audio goes
+        self._switch = GateSwitch()
         self.player.on_event = self._record
-        self.worker = TTSWorker(tts, sink or player, on_event=self._record)
+        self.worker = TTSWorker(tts, self._switch, on_event=self._record)
 
     # -- events from the player / TTS worker (their own threads) ---------------------------------
     def _record(self, name: str, at: float) -> None:
@@ -313,6 +364,10 @@ class Orchestrator:
             self._events[name] = at
             if self.latency and name in ("tts_first_audio", "playback_start"):
                 self.latency.mark(name, at=at)
+
+    def _mark(self, name: str, at: float | None = None, **extra) -> None:
+        if self.latency:
+            self.latency.mark(name, at=at, **extra)
 
     def _set_state(self, name: str) -> None:
         self.state = name
@@ -333,32 +388,77 @@ class Orchestrator:
                 except asyncio.TimeoutError:
                     continue
                 if isinstance(event, (SpeechStart, SpeechEnd)):
-                    # Wake the GPU while the user is still talking, and again when they stop:
-                    # measured, a single kick at speech start cools down again before a long
-                    # command's LLM request (> ~3 s later: TTFT 51 -> ~220 ms).
-                    if self.warmer:
+                    # Wake the GPU while the user is still talking. Without speculation it is kicked
+                    # again at speech end (the LLM request comes ~0.5 s later). With speculation
+                    # the LLM starts right at the soft end and keeps the GPU busy itself, and a
+                    # nudge there only competes with the LLM and Kokoro (measured: TTS first
+                    # audio 247 -> 505 ms).
+                    if self.warmer and (isinstance(event, SpeechStart) or not self.speculate):
                         self.warmer.kick()
                 elif isinstance(event, PartialText):
                     self.ui.user_partial(event.text)
+                elif isinstance(event, SoftEnd):
+                    await self._cancel_answer()
+                    if self.speculate and event.speculate and event.text.strip():
+                        self._start_answer(event.text, event.speech_end, event.final_ready, speculative=True)
+                elif isinstance(event, TurnReopen):
+                    await self._cancel_answer()
                 elif isinstance(event, TurnCommit):
                     if not event.text.strip():  # noise, a cough: nothing to answer
+                        await self._cancel_answer()
                         self.frontend.resume_listening()
                         continue
                     self.ui.user_final(event.text)
                     self._set_state("thinking")
-                    stats = await loop.run_in_executor(self._executor, self._respond, event)
-                    self.turns.append(stats)
-                    self.ui.turn_done(stats)
+                    answer = self._answer
+                    if answer is None or answer.text != event.text:
+                        await self._cancel_answer()
+                        answer = self._start_answer(event.text, event.speech_end, event.final_ready,
+                                                    speculative=False)
+                    answer.commit = event
+                    answer.gate.release()  # held audio plays now; later audio goes straight through
+                    stats = await asyncio.wrap_future(answer.future)
+                    self._answer = None
+                    if stats is not None:
+                        self.turns.append(stats)
+                        self.ui.turn_done(stats)
                     self.frontend.resume_listening()
                     self._set_state("listening")
                     if max_turns and len(self.turns) >= max_turns:
                         break
         finally:
+            await self._cancel_answer()
             self.frontend.stop()
         return self.turns
 
+    def _start_answer(self, text: str, speech_end: float, final_ready: float, speculative: bool) -> _Answer:
+        gate = AudioGate(self._out)
+        answer = _Answer(text, speech_end, final_ready, gate, speculative, time.perf_counter())
+        self._answer = answer
+        if speculative:
+            self.spec_started += 1
+            self._mark("speculative_start", at=answer.started)
+        answer.future = self._executor.submit(self._answer_turn, answer)
+        return answer
+
+    async def _cancel_answer(self) -> None:
+        """Drop the speculative answer: cancel the LLM stream and TTS, discard held audio."""
+        answer, self._answer = self._answer, None
+        if answer is None or answer.gate.released:
+            return
+        answer.gate.discard()
+        if answer.stream is not None:
+            answer.stream.cancel()
+        self.worker.cancel()
+        self.spec_cancelled += 1
+        self._mark("llm_cancel")
+        await asyncio.wrap_future(answer.future)
+
     def stop(self) -> None:
         self._stop.set()
+        answer = self._answer
+        if answer is not None:
+            answer.gate.discard()
         self.llm.cancel()
         self.worker.cancel()
         self.player.stop()
@@ -388,54 +488,138 @@ class Orchestrator:
 
     # -- one answer (executor thread) --------------------------------------------------------------
     def _respond(self, commit: TurnCommit) -> TurnStats:
-        stats = TurnStats(commit.text, speech_end=commit.speech_end,
-                          final_ready=commit.final_ready, commit=commit.at)
+        """Answer a committed turn directly (no speculation). Used by tests and simple callers."""
+        answer = _Answer(commit.text, commit.speech_end, commit.final_ready, AudioGate(self._out),
+                         False, time.perf_counter(), commit=commit)
+        answer.gate.release()
+        return self._answer_turn(answer)
+
+    def _answer_turn(self, answer: _Answer) -> TurnStats | None:
+        """Generate and speak `answer`. Audio stays in its gate until commit; returns None if it
+        was discarded (the user continued) before commit."""
         self._events = {}
-        messages = self.builder.build(self.memory, commit.text)
+        gate = answer.gate
+        messages = self.builder.build(self.memory, answer.text)
         self.worker.new_turn()
+        self._switch.gate = gate
         self.player.reset_counter()
         self.player.begin_utterance()
         chunker = self.chunker_factory()
-        answer: list[str] = []
+        text: list[str] = []
+        shown: list[str] = []  # UI text held back until commit
+        ui_live = False
+        speaking = False
+        requested = time.perf_counter()
+        context = self._request_context()
+        self._mark("llm_request", at=requested, speculative=answer.speculative)
         stream = self.llm.stream(messages)
+        answer.stream = stream
         self._stream, self._interrupted = stream, False
-        self.ui.agent_start()
+        error = ""
+        first_token = None
+
+        def show(piece: str | None = None) -> None:
+            nonlocal ui_live, speaking
+            if not gate.released:
+                if piece:
+                    shown.append(piece)
+                return
+            if not ui_live:
+                ui_live = True
+                self.ui.agent_start()
+                for held in shown:
+                    self.ui.agent_delta(held)
+            if piece:
+                self.ui.agent_delta(piece)
+            if text and not speaking:
+                speaking = True
+                self._set_state("speaking")
+
         try:
             for delta in stream:
+                if gate.discarded:
+                    break
                 if delta.content:
-                    if "llm_first_token" not in self._events:
-                        self._events["llm_first_token"] = time.perf_counter()
-                        if self.latency:
-                            self.latency.mark("llm_first_token", at=self._events["llm_first_token"])
-                        self._set_state("speaking")
-                    answer.append(delta.content)
-                    self.ui.agent_delta(delta.content)
+                    if first_token is None:
+                        first_token = time.perf_counter()
+                        self._events["llm_first_token"] = first_token
+                        self._mark("llm_first_token", at=first_token, speculative=answer.speculative)
+                    text.append(delta.content)
+                    show(delta.content)
                     if self._interrupted:
                         break
                     for clause in chunker.feed(delta.content):
                         self.worker.submit(clause)
-            if not self._interrupted:
+            if not (self._interrupted or gate.discarded):
                 for clause in chunker.flush():
                     self.worker.submit(clause)
             self._events["llm_done"] = time.perf_counter()
-            if self.latency:
-                self.latency.mark("llm_done", at=self._events["llm_done"])
-            self.builder.calibrate(messages, stream.stats)
-        except LLMError as error:
-            stats.error = str(error)
+            self._mark("llm_done", at=self._events["llm_done"])
+            if not gate.discarded:
+                self.builder.calibrate(messages, stream.stats)
+        except LLMError as error_:
+            error = str(error_)
+        if first_token is not None and (first_token - requested) * 1000 > self.slow_token_ms:
+            self._explain_slow_token(requested, first_token, stream, context)
         self.worker.wait_idle(60)
+        if not gate.decided.wait(30):  # no commit / reopen came: never keep a held answer
+            gate.discard()
+        if gate.discarded:
+            self._stream = None
+            return None
+        show()  # the answer was committed: show held text now
         self.player.wait_until_done()
         self.player.end_utterance()
         self._stream = None
+        commit = answer.commit
+        stats = TurnStats(answer.text, speech_end=answer.speech_end, final_ready=answer.final_ready,
+                          commit=commit.at if commit else time.perf_counter())
+        stats.error = error
         stats.interrupted = self._interrupted
-        stats.answer = "".join(answer).strip()
+        stats.answer = "".join(text).strip()
         stats.events = dict(self._events)
+        stats.events["llm_request"] = requested
+        stats.speculative = answer.speculative
         stats.spoken_s = self.player.played_samples / getattr(self.player, "sample_rate", 24_000)
         device = getattr(self.player, "device", None)
         if device is not None and getattr(self.player, "is_open", True):
             stats.speaker = device.label
         heard = self.worker.heard_text(self.player.played_samples) or stats.answer
-        self.memory.add_user(commit.text)
+        self.memory.add_user(answer.text)
         if heard:
             self.memory.add_assistant(heard)
         return stats
+
+    # -- p95 watch: why was the first token slow? -----------------------------------------------------
+    def _request_context(self) -> dict:
+        warmer = self.warmer
+        active = getattr(self.llm, "_active", None)
+        return {
+            "since_nudge_s": (time.perf_counter() - warmer._last) if warmer and warmer._last else None,
+            "nudge_running": bool(warmer and warmer._busy.locked()),
+            "tts_busy": not self.worker._idle.is_set(),
+            "open_requests": len(active) if active is not None else 0,
+        }
+
+    def _explain_slow_token(self, requested: float, first_token: float, stream, context: dict) -> None:
+        stats = getattr(stream, "stats", {}) or {}
+        causes = []
+        load_ms = stats.get("load_duration", 0) / 1e6
+        prompt_ms = stats.get("prompt_eval_duration", 0) / 1e6
+        if load_ms > 50:
+            causes.append(f"model load {load_ms:.0f} ms")
+        if stats.get("prompt_eval_count", 0) > 100:
+            causes.append(f"prompt not cached ({stats['prompt_eval_count']} tokens, {prompt_ms:.0f} ms)")
+        if getattr(stream, "retries", 0):
+            causes.append("stuck request retried")
+        if context["open_requests"] > 0:
+            causes.append(f"Ollama queue ({context['open_requests']} request(s) still open)")
+        if context["tts_busy"] or context["nudge_running"]:
+            causes.append("GPU contention (" + ("TTS" if context["tts_busy"] else "GPU nudge") + " running)")
+        if context["since_nudge_s"] is not None and context["since_nudge_s"] > 2.5:
+            causes.append(f"cold GPU (last nudge {context['since_nudge_s']:.1f} s before)")
+        if not causes:
+            causes.append(f"unknown (prompt eval {prompt_ms:.0f} ms)")
+        record = {"ttft_ms": round((first_token - requested) * 1000), "causes": causes}
+        self.slow_tokens.append(record)
+        self._mark("llm_slow", at=first_token, **record)

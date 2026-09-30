@@ -88,6 +88,9 @@ class FakeSTT:
     def cancel(self):
         self.active = False
 
+    def audio(self):
+        return np.zeros(self.fed, dtype=np.float32)
+
 
 def kinds(events: list) -> list[str]:
     return [type(e).__name__ for e in events if type(e).__name__ != "PartialText"]
@@ -107,7 +110,7 @@ def test_frontend_commits_a_turn_after_the_join_window() -> None:
     frontend._stop.set()
     thread.join(2)
 
-    assert kinds(frontend_events) == ["SpeechStart", "SpeechEnd", "FinalText", "TurnCommit"]
+    assert kinds(frontend_events) == ["SpeechStart", "SpeechEnd", "FinalText", "SoftEnd", "TurnCommit"]
     end = next(e for e in frontend_events if isinstance(e, SpeechEnd))
     commit = next(e for e in frontend_events if isinstance(e, TurnCommit))
     assert commit.text == "hello, can you check my project?"
@@ -160,7 +163,8 @@ class FakeLLM:
 
     def stream(self, messages, tools=None):
         self.requests.append(list(messages))
-        return FakeStream(self.answers.pop(0))
+        # A reopened turn asks again for the same answer (the cancelled speculation used one).
+        return FakeStream(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
 
     def cancel(self) -> None:
         pass

@@ -112,6 +112,21 @@ def load_commands(folder: Path) -> list[tuple[str, np.ndarray]]:
     return commands
 
 
+def with_mid_pause(audio: np.ndarray, pause_s: float) -> np.ndarray | None:
+    """Insert `pause_s` of silence at a word boundary in the middle of the sentence (the
+    quietest 60 ms between 35% and 65% of the speech). None if the sentence is too short."""
+    loud = np.flatnonzero(np.abs(audio) > 0.02)
+    if loud.size == 0:
+        return None
+    start, end = loud[0], loud[-1]
+    lo, hi, win = start + int((end - start) * 0.35), start + int((end - start) * 0.65), 960
+    if hi - lo < win * 2:
+        return None
+    energy = [(float(np.sqrt(np.mean(audio[i:i + win] ** 2))), i + win // 2) for i in range(lo, hi - win, 160)]
+    cut = min(energy)[1]
+    return np.concatenate([audio[:cut], np.zeros(int(pause_s * 16_000), dtype=np.float32), audio[cut:]])
+
+
 def pct(values: list[float], q: float) -> float:
     return float(np.percentile(values, q)) if values else float("nan")
 
@@ -126,6 +141,12 @@ def main() -> None:
     parser.add_argument("--gap", type=float, default=1.5, help="seconds of silence before each command")
     parser.add_argument("--play", action="store_true")
     parser.add_argument("--label", default="")
+    parser.add_argument("--join", type=int, default=None, help="join window ms (default: settings)")
+    parser.add_argument("--no-smart-turn", action="store_true")
+    parser.add_argument("--no-speculate", action="store_true")
+    parser.add_argument("--pause-test", action="store_true",
+                        help="insert a mid-sentence pause in each command to measure cut-offs (M4)")
+    parser.add_argument("--pause-ms", type=int, default=800)
     args = parser.parse_args()
     from config.settings import load_settings as _settings
     from metrics.system_check import preflight
@@ -134,6 +155,16 @@ def main() -> None:
     preflight(llm_url=_s.llm_url, keep_model=_s.llm_model)
     settings = load_settings()
     commands = load_commands(Path("bench/data/commands") / args.folder)
+    if args.pause_test:
+        commands = [(text, paused) for text, audio in commands
+                    if len(text.split()) >= 5 and (paused := with_mid_pause(audio, args.pause_ms / 1000)) is not None]
+    turn_detector = None
+    if not args.no_smart_turn and settings.smart_turn:
+        from voice.turn_detector import SmartTurn
+
+        turn_detector = SmartTurn(settings.models_dir / "smart_turn" / "smart-turn-v3.2-cpu.onnx",
+                                  threshold=settings.smart_turn_threshold)
+    join_ms = args.join if args.join is not None else settings.join_window_ms
 
     stt = streaming_from_settings(settings)
     tts = kokoro_from_settings(settings)
@@ -147,17 +178,20 @@ def main() -> None:
     latency = LatencyLog(settings.latency_log, run_id=f"conv-{args.label or 'default'}-{int(time.time())}")
     frontend = AudioFrontEnd(mic, SileroVAD(threshold=settings.vad_threshold, start_ms=settings.vad_start_ms,
                                             end_ms=settings.vad_end_ms),
-                             stt, pre_roll_ms=settings.pre_roll_ms, join_window_ms=settings.join_window_ms,
-                             latency=latency)
+                             stt, pre_roll_ms=settings.pre_roll_ms, join_window_ms=join_ms,
+                             latency=latency, turn_detector=turn_detector,
+                             max_wait_ms=settings.smart_turn_max_wait_ms)
     deadline = time.perf_counter() + args.minutes * 60 if args.minutes else None
     total = 10**6 if deadline else args.turns
     said = {"count": 0}
+    said_texts: list[str] = []
 
     def next_command() -> None:
         if said["count"] >= total or (deadline and time.perf_counter() > deadline):
             return
-        _, audio = commands[said["count"] % len(commands)]
+        text, audio = commands[said["count"] % len(commands)]
         said["count"] += 1
+        said_texts.append(text)
         mic.say(np.concatenate([np.zeros(int(args.gap * 16_000), dtype=np.float32), audio]))
 
     def on_state(name: str) -> None:
@@ -168,7 +202,8 @@ def main() -> None:
         frontend, llm, builder, Memory(), tts, player, latency=latency,
         warmer=None if args.no_nudge else GpuWarmer(),
         sink=GainSink(player, 1.0 if args.play else 0.0), ui=QuietUI(),
-        chunker_factory=lambda: ClauseChunker(first_max_words=args.first_words), on_state=on_state)
+        chunker_factory=lambda: ClauseChunker(first_max_words=args.first_words), on_state=on_state,
+        speculate=not args.no_speculate)
 
     async def run() -> list:
         task = asyncio.create_task(orchestrator.run(max_turns=None if deadline else args.turns))
@@ -190,7 +225,8 @@ def main() -> None:
               ("join wait", "stt_final", "turn_commit"), ("LLM 1st token", "turn_commit", "llm_first_token"),
               ("TTS 1st audio", "llm_first_token", "tts_first_audio"),
               ("queue->play", "tts_first_audio", "playback_start")]
-    label = args.label or f"first_words={args.first_words} nudge={'off' if args.no_nudge else 'on'}"
+    label = args.label or (f"join={join_ms} smart_turn={'off' if turn_detector is None else 'on'} "
+                           f"speculate={'off' if args.no_speculate else 'on'}{' PAUSE-TEST' if args.pause_test else ''}")
     print(f"\n== {label}: {len(turns)} turns in {elapsed / 60:.1f} min")
     for i, turn in enumerate(turns, 1):
         heard = turn.ms("speech_end", "playback_start")
@@ -200,6 +236,21 @@ def main() -> None:
     for name, a, b in stages:
         values = [v for t in turns if (v := t.ms(a, b)) is not None]
         print(f"  {name:<16} {pct(values, 50):6.0f} ms {pct(values, 95):6.0f} ms")
+    spec_turns = [t for t in turns if t.speculative]
+    spec_tts = [v for t in spec_turns if (v := t.ms("llm_first_token", "tts_first_audio")) is not None]
+    print(f"  speculation: {orchestrator.spec_started} started, {orchestrator.spec_cancelled} cancelled "
+          f"(reopen rate {orchestrator.spec_cancelled / max(1, orchestrator.spec_started):.0%}); "
+          f"{len(spec_turns)}/{len(turns)} answers were prepared early; "
+          f"TTS 1st audio during speculation p50 {pct(spec_tts, 50):.0f} ms, p95 {pct(spec_tts, 95):.0f} ms")
+    cutoffs = [(said, t.user_text) for said, t in zip(said_texts, turns)
+               if len(t.user_text.split()) < 0.7 * len(said.split())]
+    print(f"  cut-offs (answered before the sentence was finished): {len(cutoffs)}/{len(turns)} "
+          f"({len(cutoffs) / max(1, len(turns)):.0%})")
+    for said, heard in cutoffs[:5]:
+        print(f"      said {said!r} -> answered {heard!r}")
+    print(f"  slow LLM first tokens (> {orchestrator.slow_token_ms:.0f} ms): {len(orchestrator.slow_tokens)}")
+    for record in orchestrator.slow_tokens:
+        print(f"      {record['ttft_ms']} ms: {'; '.join(record['causes'])}")
     print(f"  audio: {player.underflows} underflows, {player.starved_blocks} gaps; "
           f"mic blocks dropped: 0 (file mic); GPU nudges: "
           f"{orchestrator.warmer.kicks if orchestrator.warmer else 0}")

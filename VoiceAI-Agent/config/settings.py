@@ -51,7 +51,10 @@ class Settings(BaseSettings):
     min_speech_ms: int = 350  # shorter turns (clicks, breaths, noise) are ignored
     save_utterances: bool = False  # diagnostics: keep the last 20 things you said (logs/utterances)
     bargein_min_ms: int = 160
+    smart_turn: bool = True  # semantic end-of-turn detection (voice/turn_detector.py)
     smart_turn_threshold: float = 0.5
+    smart_turn_max_wait_ms: int = 1600  # sentence judged unfinished: answer anyway after this silence
+    speculate: bool = True  # prepare the answer during the wait, play it only on commit
 
     latency_log: Path = Path("logs/latency.jsonl")
 

@@ -123,13 +123,21 @@ def build_engine(
     from metrics.utterance_log import UtteranceLog
 
     utterances = UtteranceLog(settings.latency_log.parent / "utterances", enabled=settings.save_utterances)
+    turn_detector = None
+    if settings.smart_turn:
+        from voice.turn_detector import SmartTurn
+
+        turn_detector = SmartTurn(settings.models_dir / "smart_turn" / "smart-turn-v3.2-cpu.onnx",
+                                  threshold=settings.smart_turn_threshold)
     frontend = AudioFrontEnd(audio, vad, stt, pre_roll_ms=settings.pre_roll_ms,
                              join_window_ms=settings.join_window_ms, latency=latency,
                              min_speech_ms=settings.min_speech_ms, on_ignored=on_ignored,
-                             utterance_log=utterances)
+                             utterance_log=utterances, turn_detector=turn_detector,
+                             max_wait_ms=settings.smart_turn_max_wait_ms)
     audio.on_mic_change = frontend.reset_audio
     orchestrator = Orchestrator(frontend, llm, builder, Memory(), tts, player, latency=latency,
-                                warmer=warmer, chunker_factory=ClauseChunker, ui=ui)
+                                warmer=warmer, chunker_factory=ClauseChunker, ui=ui,
+                                speculate=settings.speculate)
     audio.start_monitor()
     return Engine(settings, orchestrator, frontend, audio, mic, player, tts, latency,
                   time.perf_counter() - started)

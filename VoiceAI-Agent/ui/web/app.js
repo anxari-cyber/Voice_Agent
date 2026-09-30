@@ -219,7 +219,8 @@ function applySettings(s, voices) {
   $("speed-value").textContent = `${Number(s.speed).toFixed(2)}×`;
   $("silence").value = s.silence_ms;
   $("silence-value").textContent = `${(s.silence_ms / 1000).toFixed(2)} s`;
-  setTheme(s.theme || "dark");
+  const forced = location.hash.includes("light") ? "light" : location.hash.includes("dark") ? "dark" : "";
+  setTheme(forced || s.theme || "dark");
 }
 function voiceLabel(v) {
   const names = { a: "American", b: "British" }, gender = { f: "female", m: "male" };
@@ -263,4 +264,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 try { setTheme(localStorage.getItem("nexa-theme") || "dark"); } catch (e) { setTheme("dark"); }
+// Deep links for docs/screenshots: #settings opens the panel, #light / #dark picks the theme.
+if (location.hash.includes("light")) setTheme("light");
+if (location.hash.includes("settings")) openSettings(true);
 connect();

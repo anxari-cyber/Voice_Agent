@@ -1,11 +1,29 @@
-# VoiceAI-Agent
+# Nexa
 
-A local, low-latency voice agent for Windows. Everything runs on your own PC with open-source
-models: no cloud APIs and no API keys, and it works offline after setup. Interrupting it while
-it talks is planned (roadmap Step 2.2).
+**Nexa** is a private, low-latency voice assistant for Windows. Everything runs on your own PC
+with open-source models: no cloud APIs and no API keys, and it works offline after setup.
+Interrupting it by talking is planned (roadmap Step 2.2); until then, use the **Stop** button.
 
 - **Plan:** [../plan_v3_roadmap.md](../plan_v3_roadmap.md)
 - **Measured results so far:** [../implementation.md](../implementation.md)
+
+## Start Nexa
+
+- **Double-click "Nexa" on your Desktop** (or find it in the Start menu), or
+- run `.\Nexa` in the `Voice_agent` folder.
+
+A loading screen shows the startup (about 10 s). Then just talk. The window shows:
+
+- **the orb:** listening (calm), hearing you (brighter), thinking (spinning), speaking (pulsing);
+- **live captions** of what you say and what Nexa answers, plus the conversation on the right;
+- **the mic and speaker in use** with a level meter, and the response time of the last answer
+  (hover it for the breakdown);
+- **controls:** **Mute** (M), **Stop** speaking (Esc), **New chat** (Ctrl+N);
+- **Settings** (gear icon): voice, speaking speed, how long to wait after you stop talking,
+  dark/light theme. They are saved in `config/ui_settings.json`.
+
+To recreate the shortcuts: `.venv\Scripts\python -m app.shortcut` (remove them: `--remove`).
+The console version is still available: `.\talk` (or `voiceai run`).
 
 ## How it works
 

@@ -153,6 +153,8 @@ kbd { font: 11px/1 ui-monospace, Consolas, monospace; padding: 2px 5px; border: 
 .field label { font-weight: 600; display: flex; justify-content: space-between; }
 .value { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); }
+.toggle { align-items: center; cursor: pointer; }
+.toggle input { width: 18px; height: 18px; accent-color: var(--accent); }
 select, input[type=range] { width: 100%; }
 select { height: 38px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; }
 input[type=range] { accent-color: var(--accent); }

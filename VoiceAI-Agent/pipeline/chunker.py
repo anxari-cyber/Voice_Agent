@@ -24,7 +24,8 @@ ABBREVIATIONS = {
     "a.m", "p.m", "u.s", "u.k", "fig", "inc", "ltd", "approx", "dept", "mt", "rs",
 }  # not "no", "min", "max": they are common last words of a sentence
 FIRST_MIN_WORDS = 2
-FIRST_MAX_WORDS = 6
+FIRST_MAX_WORDS = 3  # B1: start speaking after 2-3 words
+FIRST_EXTRA_WORDS = 2  # a forced first cut may move <= 2 words to avoid ending on 'the'/'and'
 MIN_WORDS = 4
 MAX_WORDS = 25
 EXTRA_WORDS = 3
@@ -90,7 +91,7 @@ class ClauseChunker:
         max_words = self.first_max_words if first else self.max_words
         cut = self._find_punctuation_cut(min_words, final)
         if cut is None:
-            cut = self._find_length_cut(max_words, final)
+            cut = self._find_length_cut(max_words, final, FIRST_EXTRA_WORDS if first else EXTRA_WORDS)
         if cut is None:
             return None
         clause, self._buffer = self._buffer[:cut].strip(), self._buffer[cut:]
@@ -127,7 +128,7 @@ class ClauseChunker:
             return end
         return None
 
-    def _find_length_cut(self, max_words: int, final: bool) -> int | None:
+    def _find_length_cut(self, max_words: int, final: bool, extra: int = EXTRA_WORDS) -> int | None:
         """Cut after `max_words` complete words (a word is complete once whitespace follows).
 
         A forced cut doesn't end on a function word ("... and it" / "... the"): it moves up to
@@ -138,12 +139,15 @@ class ClauseChunker:
             words.append((match.group(1), match.end(1)))
         if len(words) < max_words:
             return None
-        for count in range(max_words, min(len(words), max_words + EXTRA_WORDS) + 1):
+        for count in range(max_words, min(len(words), max_words + extra) + 1):
             word, end = words[count - 1]
-            if word.lower().strip(",.!?;:\"'") not in WEAK_ENDINGS:
-                return end
-        if len(words) >= max_words + EXTRA_WORDS or final:
-            return words[min(len(words), max_words + EXTRA_WORDS) - 1][1]
+            if word.lower().strip(",.!?;:\"'") in WEAK_ENDINGS:
+                continue
+            if word.endswith(".") and self._is_abbreviation(self._buffer[: end - 1]):
+                continue  # never pause right after "Mrs." / "Dr." / an initial
+            return end
+        if len(words) >= max_words + extra or final:
+            return words[min(len(words), max_words + extra) - 1][1]
         return None  # wait for more words: the next one may be a good place to cut
 
     @staticmethod

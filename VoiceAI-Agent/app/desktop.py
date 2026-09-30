@@ -25,7 +25,7 @@ from ui.server import UIServer
 
 APP_NAME = "Nexa"
 SETTINGS_FILE = PROJECT_DIR / "config" / "ui_settings.json"
-DEFAULTS = {"speed": 1.0, "silence_ms": 700, "voice": "", "theme": "dark"}
+DEFAULTS = {"speed": 1.0, "silence_ms": 700, "voice": "", "theme": "dark", "save_utterances": False}
 LIMITS = {"speed": (0.7, 1.4), "silence_ms": (400, 1600)}
 
 
@@ -51,6 +51,8 @@ def clean_settings(values: dict, current: dict) -> dict:
             value = int(value) if key == "silence_ms" else round(value, 2)
         elif key == "theme":
             value = "light" if value == "light" else "dark"
+        elif key == "save_utterances":
+            value = value is True or value == "true"
         else:
             value = str(value)
         result[key] = value
@@ -151,6 +153,9 @@ class NexaApp:
         engine = self.engine
         engine.tts.config.speed = settings["speed"]
         engine.frontend.join_window = settings["silence_ms"] / 1000
+        log = engine.frontend.utterance_log
+        if log is not None:
+            log.enabled = bool(settings["save_utterances"]) or engine.settings.save_utterances
         voice = settings["voice"] or engine.tts.config.voice
         if voice in self._voices and voice != getattr(engine.tts, "_loaded_voice", engine.tts.config.voice):
             path = Path(engine.settings.models_dir) / "kokoro-torch" / "voices" / f"{voice}.pt"

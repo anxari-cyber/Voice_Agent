@@ -97,7 +97,11 @@ def test_empty_and_whitespace_input() -> None:
 
 
 def test_i_at_the_end_is_not_treated_as_an_initial() -> None:
-    assert chunk_stream("Nobody knows it better than I. That is the truth, my friend.")[0].endswith("I.")
+    assert not ClauseChunker._is_abbreviation("Nobody knows it better than I")  # "I." ends a sentence
+    assert ClauseChunker._is_abbreviation("a book by J")  # a real initial
+    chunker = ClauseChunker()
+    chunker.feed("Okay. ")  # first clause done; later clauses need >= 4 words
+    assert chunker.feed("Nobody knows it better than I. That is true.") == ["Nobody knows it better than I."]
 
 
 def test_reset_makes_the_next_clause_short_again() -> None:

@@ -69,7 +69,8 @@ class AudioFrontEnd:
 
     def __init__(self, source: AudioSource, vad, stt, emit: Callable[[object], None] | None = None,
                  pre_roll_ms: int = 500, join_window_ms: int = 700, latency: LatencyLog | None = None,
-                 min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None):
+                 min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None,
+                 utterance_log=None):
         self.source = source
         self.vad = vad
         self.stt = stt
@@ -80,6 +81,7 @@ class AudioFrontEnd:
         self.min_speech_s = min_speech_ms / 1000
         self.on_ignored = on_ignored or (lambda text, reason: None)
         self.ignored = 0
+        self.utterance_log = utterance_log  # optional diagnostics (metrics/utterance_log.py)
         self.listening = threading.Event()
         self.listening.set()
         self.muted = False  # user pressed "mute": audio is ignored, nothing is heard
@@ -110,6 +112,15 @@ class AudioFrontEnd:
         """Listen again from now on; anything heard while paused (the agent's voice) is dropped."""
         self._reset.set()
         self.listening.set()
+
+    def _save_utterance(self, pending: _Pending, reason: str | None) -> None:
+        log = self.utterance_log
+        if log is not None and log.enabled:
+            try:
+                log.save(self.stt.audio(), pending.text, speech_s=round(pending.speech_s, 2),
+                         ignored=reason or "", mode=self.stt.last_final.get("mode", ""))
+            except OSError:
+                pass  # diagnostics must never break listening
 
     def _mark(self, event: str, at: float | None = None, **extra) -> None:
         if self.latency:
@@ -197,6 +208,7 @@ class AudioFrontEnd:
 
             if pending and arrived - pending.speech_end >= self.join_window:
                 reason = ignore_reason(pending.text, pending.speech_s, self.min_speech_s)
+                self._save_utterance(pending, reason)
                 if reason:  # noise / a filler sound: don't answer, keep listening
                     self.ignored += 1
                     self.on_ignored(pending.text, reason)

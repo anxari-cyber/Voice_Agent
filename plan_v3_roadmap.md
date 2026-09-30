@@ -96,6 +96,42 @@ Already built and measured (see `implementation.md` → Results):
 
 ---
 
+## 1b. Current plan: Nexa accuracy, speed and intelligence (agreed 2026-09-30)
+
+**Status before this plan:** the Nexa desktop app works (U1–U4). Median of 216 real turns:
+speech end → first audio **1.07 s** = STT 257 ms (incl. the 200 ms VAD end wait) + **join wait
+500 ms** + LLM first token 56 ms + first token → sound 286 ms. Speech already starts before the
+answer is finished (streaming per clause); most of the delay is the join wait.
+Wrong words come mostly from the mic (AirPods = Bluetooth call quality), plus noise, int8
+quantisation, cut sentences, and answering low-confidence transcripts.
+
+### Order (each step ends with a Checkpoint report, then stop)
+
+| # | Step | What | Done when |
+|---|---|---|---|
+| 1 | **C1** Nexa identity | System prompt: Nexa, a private voice assistant on this PC, never "I'm Qwen / Alibaba" | Asked "who are you / who made you", it answers as Nexa |
+| 2 | **B1** Short first phrase | First clause after 2–3 words | Lower "first token → sound"; no choppy start by ear |
+| 3 | **A1** Recording baseline | `bench/record_commands.py` (30 sentences per mic label) + a **diagnostics switch** that keeps the last 20 utterances with transcripts | The user records a baseline with AirPods; WER measured |
+| 4 | **B2 + A4** Speculative start + Smart Turn | Start LLM/TTS at the soft end but hold the audio; commit when Smart Turn says the sentence is complete (else wait ≤ 1.5–2 s); reopen and cancel if the user continues | p50 speech end → first audio **≤ 0.6 s**; 0 answers to half sentences in scripted tests |
+| 5 | **B-fill** Instant fillers | Pre-synthesised at startup in the same Kokoro voice ("Okay," / "Sure," / "Let me see,"); only **after commit**, only if the real answer isn't ready within ~0.3 s, never before questions where it sounds odd, varied, and the LLM is told a filler was already said; same player queue, loudness-matched, no gap or volume jump | Perceived response (speech end → first sound, filler or answer) **~0.25–0.3 s**, logged separately from the real-answer time |
+| 6 | **A2** STT bake-off (after the new mic) | On the user's recordings: Parakeet v2 int8 (now) / v2 fp32 / v3 / Whisper large-v3-turbo | Best WER with final ≤ 150 ms, chosen by numbers |
+| 7 | **A5** Confidence | First confirm per-token confidence from onnx-asr (`logprobs` in its timestamped result). Ask "Sorry, could you repeat that?" only when confidence is low **and** it affects several words; at most once every few turns | Fewer wrong-word answers, rarely asks to repeat |
+| 8 | **B4** Barge-in (Step 2.2) | Talk while Nexa talks → it stops and listens. **Headphones required** in the desktop app (no echo cancellation yet); WebRTC AEC = R&D | Stop < 150 ms, 0 self-interruptions with headphones |
+| 9 | **Phase D** Usable everywhere | = original Phase 3 + Step 4.1: Session/SessionManager, Realtime WebSocket server (OpenAI Realtime event subset), web client (browser echo cancellation gives barge-in on speakers) | The user's main goal. Done-when as in Steps 3.1–3.3 and 4.1 |
+| 10 | **C2** Brain bake-off | Qwen3-4B (now) vs Qwen3.5-9B / Qwen3-8B on 30 real prompts; optional router (4B chat, bigger model for hard questions). Measured **after B2** | A bigger model is allowed only if speech end → first audio stays **≤ ~0.6 s** and VRAM fits next to Kokoro |
+| 11 | **A3** Noise suppression (switch) | DeepFilterNet3; first check its numpy < 2 pin against our numpy 2 → prefer an ONNX build, or RNNoise | Kept on only if WER improves |
+| 12 | **C3 / C4** Tools and memory | Time/date, calculator, notes/reminders, files in a chosen folder, optional local web search; long-term memory | As in Steps 4.2 and 4.5 |
+
+A6 (mic quality hints in the UI) is folded into A1/A2.
+
+### Regression check in every checkpoint (automatic)
+
+- **Latency:** `bench/conversation_test.py` on the same 20 synthetic turns. Compare p50 speech end → first audio with the previous checkpoint.
+- **WER:** `bench/stt_bench.py` on the same recordings (once they exist).
+- Flag **❌ with an explanation** if latency p50 is **> 10% worse** or WER is **> 1 point worse**. Before flagging, run the test once more: a 30-sentence WER moves ~1 point per 1–2 words, and latency p50 wobbles ~±5%.
+
+---
+
 ## 2. Working rules (apply to every step)
 
 1. **One step at a time.** Finish, run the checks, write the Checkpoint report, then stop and wait.
@@ -328,7 +364,7 @@ agent's own voice (headphones), and follow-up answers that correctly refer to th
 
 **Done when:** all tests pass, and a listening test of 10 tricky sentences sounds right.
 
-### Step 2.4 Instant acknowledgements (filler cache)
+### Step 2.4 Instant acknowledgements (filler cache): see 1b step 5 (B-fill)
 - At startup, pre-synthesise a few short phrases ("Okay.", "One second.", "Let me check that.").
 - Use them only when a tool call or Worker task will take > 700 ms. Never on normal replies.
 

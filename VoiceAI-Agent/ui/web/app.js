@@ -219,6 +219,7 @@ function applySettings(s, voices) {
   $("speed-value").textContent = `${Number(s.speed).toFixed(2)}×`;
   $("silence").value = s.silence_ms;
   $("silence-value").textContent = `${(s.silence_ms / 1000).toFixed(2)} s`;
+  $("save-utterances").checked = !!s.save_utterances;
   const forced = location.hash.includes("light") ? "light" : location.hash.includes("dark") ? "dark" : "";
   setTheme(forced || s.theme || "dark");
 }
@@ -249,6 +250,7 @@ $("settings-btn").onclick = () => openSettings(true);
 $("close-settings").onclick = () => openSettings(false);
 $("scrim").onclick = () => openSettings(false);
 $("voice").onchange = (e) => saveSettings({ voice: e.target.value });
+$("save-utterances").onchange = (e) => saveSettings({ save_utterances: e.target.checked });
 $("speed").oninput = (e) => { $("speed-value").textContent = `${Number(e.target.value).toFixed(2)}×`; };
 $("speed").onchange = (e) => saveSettings({ speed: Number(e.target.value) });
 $("silence").oninput = (e) => { $("silence-value").textContent = `${(e.target.value / 1000).toFixed(2)} s`; };

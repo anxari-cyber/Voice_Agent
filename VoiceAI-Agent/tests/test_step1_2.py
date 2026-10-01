@@ -340,3 +340,18 @@ def test_stall_after_content_is_an_error_not_a_retry() -> None:
         for delta in stream:
             received.append(delta.content)
     assert received == ["Hel"] and len(calls) == 1
+
+
+def test_block_trimming_keeps_the_prompt_prefix_stable() -> None:
+    memory = Memory(trim_to=0.6)
+    firsts, budget = [], 400
+    for i in range(60):
+        memory.add_user(f"question {i} with a few more words in it")
+        memory.add_assistant("an answer that is about as long as a normal spoken reply would be")
+        firsts.append(memory.messages(budget)[0]["content"])
+    changes = sum(1 for a, b in zip(firsts, firsts[1:]) if a != b)
+    assert memory.trims >= 2
+    assert changes == memory.trims  # the start only moves when a block is trimmed, not every turn
+    assert changes < 60 / 4
+    assert sum(memory.estimator.tokens(m["content"]) for m in memory.messages(budget)) <= budget
+    assert memory.messages(budget)[0]["role"] == "user"

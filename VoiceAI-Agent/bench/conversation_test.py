@@ -250,6 +250,9 @@ def main() -> None:
           f"({len(cutoffs) / max(1, len(turns)):.0%})")
     for said, heard in cutoffs[:5]:
         print(f"      said {said!r} -> answered {heard!r}")
+    misses = [t for t in turns if t.prompt_tokens - t.prompt_cached > 100]
+    print(f"  prompt cache: {len(turns) - len(misses)}/{len(turns)} hits"
+          + (f"; misses at turns {[turns.index(t) + 1 for t in misses]}" if misses else ""))
     print(f"  slow LLM first tokens (> {orchestrator.slow_token_ms:.0f} ms): {len(orchestrator.slow_tokens)}")
     for record in orchestrator.slow_tokens:
         print(f"      {record['ttft_ms']} ms: {'; '.join(record['causes'])}")

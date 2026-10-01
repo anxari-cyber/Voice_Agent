@@ -49,6 +49,7 @@ from pipeline.events import (
 from pipeline.gate import AudioGate, GateSwitch
 from pipeline.tts_worker import TTSWorker
 from pipeline.turn_filter import ignore_reason
+from pipeline.turn_text import turn_complete
 
 SAMPLE_RATE = 16_000
 
@@ -215,15 +216,19 @@ class AudioFrontEnd:
                     self.emit(SpeechEnd(happened))
                     self.emit(FinalText(text, ready, info.get("ms", 0.0), info.get("mode", "")))
                     speculate = ignore_reason(text, speech_s, self.min_speech_s) is None
-                    probability = None
-                    if speculate and self.turn_detector is not None:
-                        try:
-                            pending.complete, probability = self.turn_detector.is_complete(self.stt.audio())
-                        except Exception as error:  # noqa: BLE001 - never let it stop listening
-                            self.turn_detector = None  # fall back to the silence-only rule
-                            self.on_ignored("", f"Smart Turn failed ({error}); using the silence rule")
+                    probability, why = None, ""
+                    if speculate:
+                        smart = None
+                        if self.turn_detector is not None:
+                            try:
+                                smart = self.turn_detector.is_complete(self.stt.audio())
+                                probability = smart[1]
+                            except Exception as error:  # noqa: BLE001 - never let it stop listening
+                                self.turn_detector = None  # fall back to the silence-only rule
+                                self.on_ignored("", f"Smart Turn failed ({error}); using the silence rule")
+                        pending.complete, why = turn_complete(text, smart)
                     pending.speculated = speculate
-                    self._mark("turn_soft_end", complete=pending.complete,
+                    self._mark("turn_soft_end", complete=pending.complete, why=why,
                                probability=None if probability is None else round(probability, 3))
                     self.emit(SoftEnd(text, happened, ready, speculate, pending.complete, probability))
 
@@ -263,6 +268,8 @@ class TurnStats:
     error: str = ""
     interrupted: bool = False
     speculative: bool = False  # the answer was prepared before the turn was committed
+    prompt_tokens: int = 0  # Ollama prompt_eval_count (whole prompt)
+    prompt_cached: int = 0  # ... of which came from the prompt cache
     spoken_s: float = 0.0  # seconds of speech that reached the sound card
     speaker: str = ""  # which speaker it went to
 
@@ -580,6 +587,8 @@ class Orchestrator:
         stats.events = dict(self._events)
         stats.events["llm_request"] = requested
         stats.speculative = answer.speculative
+        stats.prompt_tokens = (stream.stats or {}).get("prompt_eval_count", 0)
+        stats.prompt_cached = (stream.stats or {}).get("prompt_eval_cached_count", 0)
         stats.spoken_s = self.player.played_samples / getattr(self.player, "sample_rate", 24_000)
         device = getattr(self.player, "device", None)
         if device is not None and getattr(self.player, "is_open", True):
@@ -608,8 +617,10 @@ class Orchestrator:
         prompt_ms = stats.get("prompt_eval_duration", 0) / 1e6
         if load_ms > 50:
             causes.append(f"model load {load_ms:.0f} ms")
-        if stats.get("prompt_eval_count", 0) > 100:
-            causes.append(f"prompt not cached ({stats['prompt_eval_count']} tokens, {prompt_ms:.0f} ms)")
+        new_tokens = stats.get("prompt_eval_count", 0) - stats.get("prompt_eval_cached_count", 0)
+        if new_tokens > 100:
+            causes.append(f"prompt cache miss ({new_tokens} new of {stats.get('prompt_eval_count', 0)} tokens, "
+                          f"{prompt_ms:.0f} ms)")
         if getattr(stream, "retries", 0):
             causes.append("stuck request retried")
         if context["open_requests"] > 0:

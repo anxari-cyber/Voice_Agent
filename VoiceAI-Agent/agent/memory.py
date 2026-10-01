@@ -67,9 +67,15 @@ class Turn:
 
 
 class Memory:
-    def __init__(self, estimator: TokenEstimator | None = None) -> None:
+    """Turn history. Trimming happens in blocks (see `messages`) so the prompt prefix, and with
+    it Ollama's prompt cache, stays the same for many turns instead of shifting every turn."""
+
+    def __init__(self, estimator: TokenEstimator | None = None, trim_to: float = 0.6) -> None:
         self.turns: list[Turn] = []
         self.estimator = estimator or DEFAULT_ESTIMATOR
+        self.trim_to = trim_to  # after a trim, history uses at most this share of the budget
+        self._first = 0  # index of the oldest turn still sent (only ever moves forward)
+        self.trims = 0
 
     def add_user(self, text: str) -> None:
         self.turns.append(Turn("user", text))
@@ -88,28 +94,35 @@ class Memory:
                     self.turns[index].content = spoken_text.strip()
                 else:
                     del self.turns[index]
+                    if index < self._first:
+                        self._first -= 1
                 return
 
     def clear(self) -> None:
         self.turns.clear()
+        self._first = 0
 
     def messages(self, budget_tokens: int) -> list[dict]:
-        """The most recent turns that fit in `budget_tokens`, oldest first.
+        """The recent turns that fit in `budget_tokens`, oldest first.
 
-        Consecutive turns with the same role are merged (e.g. two user turns in a row after
-        an unheard answer was removed), whole turns are dropped from the oldest end, and the
-        history never starts with an assistant turn.
+        Block trimming: while the history fits, nothing is dropped. When it no longer fits, the
+        oldest turns are dropped until it uses at most `trim_to` of the budget, in one go. The
+        start then stays put for many turns, so every request shares the cached prefix
+        (dropping one turn per request would change the prompt from the first message on and
+        miss the cache every turn). Consecutive same-role turns are merged, and the history
+        never starts with an assistant turn.
         """
-        merged = merge_same_role([turn.as_message() for turn in self.turns])
-        kept: list[dict] = []
-        used = 0
-        for message in reversed(merged):
-            cost = self.estimator.tokens(message["content"])
-            if used + cost > budget_tokens:
-                break
-            kept.append(message)
-            used += cost
-        kept.reverse()
+        cost = [self.estimator.tokens(turn.content) for turn in self.turns]
+        if sum(cost[self._first:]) > budget_tokens:
+            target = budget_tokens * self.trim_to
+            while self._first < len(self.turns) and sum(cost[self._first:]) > target:
+                self._first += 1
+            self.trims += 1
+        while self._first < len(self.turns) and self.turns[self._first].role == "assistant":
+            self._first += 1
+        kept = merge_same_role([turn.as_message() for turn in self.turns[self._first:]])
+        while kept and sum(self.estimator.tokens(m["content"]) for m in kept) > budget_tokens:
+            kept.pop(0)  # a single huge turn: last resort
         while kept and kept[0]["role"] == "assistant":
             kept.pop(0)
         return kept

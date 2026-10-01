@@ -1,0 +1,15 @@
+# Line endings: store LF in git and check out LF, so core.autocrlf=true no longer warns
+# "LF will be replaced by CRLF". Windows scripts keep CRLF so they run correctly.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files: never touch line endings or diff them as text
+*.onnx binary
+*.pt binary
+*.pth binary
+*.wav binary
+*.ico binary
+*.png binary
+*.jpg binary

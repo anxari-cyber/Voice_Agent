@@ -461,3 +461,17 @@ Scripted conversation (`bench/conversation_test.py`): the real pipeline (VAD, Pa
 - **Remaining cut-offs:** all 4 are sentence starts that are complete sentences on their own ("How many files?", "Read the README file.", "Write a short note.", "The version should be 3.5."). No end-of-turn signal can know more words follow. They need barge-in continuation (B4: the user keeps talking, Nexa stops and merges the sentence).
 - **The "prompt not cached" diagnosis from the previous checkpoint was wrong:** it read `prompt_eval_count` (the whole prompt) instead of the uncached part (`prompt_eval_count − prompt_eval_cached_count`). The real hit rate was ~100% all along; the slow first tokens were a **cold GPU** during long sentences. Fixed with a nudge every ~1.5 s while the user speaks.
 - **Block trimming** (`agent/memory.py`): history is trimmed to 60% of the budget at once instead of one turn per request. 120-turn simulation: the prefix changes 6 times instead of every turn from turn 38 on (cache hit rate ~31% → 95% in long conversations).
+
+### Step 2 results: first saved scorecard (2026-10-01, new prompt + normaliser)
+
+| Metric | Now | Target |
+|---|---|---|
+| M1 turn latency p50 / p95 | 630 / 714 ms | < 500 / < 800 ms |
+| M4 cut-offs (800 ms mid-sentence pause) | 17% (4/24, all complete sentence starts: needs B4) | < 2% |
+| M8 answer quality (50 questions) | 66%: advice 90, general 86, **iak 12**, identity 100, reasoning 100, trap 100 | > 85% |
+| M9 hallucination | 2% (1/50: "Lab Pe Aati Hai Dua" attributed to Gulzar) | < 2% |
+| Speakable style | 100% | — |
+| Prompt cache / slow first tokens | 100% / 0 | — |
+
+- Idara Al Khair questions fail because the model doesn't know them, and it correctly says "I don't know" instead of inventing (the 2 unanswerable ones pass). RAG (step 7) should fix this.
+- **Judge caveat:** qwen3:14b accepted "seventeen times six is one hundred and twenty" (wrong: 102) as correct. Math answers need an exact check, not an LLM judge.

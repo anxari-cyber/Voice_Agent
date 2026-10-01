@@ -1,0 +1,11 @@
+{"id": "rec01", "metric": "M7", "ask": "Tell me about the solar system in a few sentences.", "interrupt_after_s": 2.0, "interrupt": "Wait, just tell me which planet is the biggest.", "expect": "Stops, then answers Jupiter; does not repeat the part already said."}
+{"id": "rec02", "metric": "M7", "ask": "Explain how to make tea step by step.", "interrupt_after_s": 2.5, "interrupt": "No, I mean green tea.", "expect": "Stops and adapts the explanation to green tea."}
+{"id": "rec03", "metric": "M7", "ask": "What can you help me with?", "interrupt_after_s": 1.5, "interrupt": "Okay stop, what is seventeen times six?", "expect": "Stops and answers 102."}
+{"id": "rec04", "metric": "M7", "ask": "Give me three tips to sleep better.", "interrupt_after_s": 3.0, "interrupt": "What was the first tip again?", "expect": "Repeats the first tip it actually said (context repair: only what was heard)."}
+{"id": "rec05", "metric": "M7", "ask": "Tell me about Pakistan.", "interrupt_after_s": 2.0, "interrupt": "Sorry, I meant its capital only.", "expect": "Stops and says Islamabad."}
+{"id": "rec06", "metric": "M7", "ask": "How do I save water at home?", "interrupt_after_s": 2.0, "interrupt": "Thank you, that's enough.", "expect": "Stops and acknowledges briefly, without continuing the list."}
+{"id": "bc01", "metric": "M6", "backchannel": "Mm-hmm.", "during_s": 2.0, "expect": "Keeps talking (a backchannel is not an interruption)."}
+{"id": "bc02", "metric": "M6", "backchannel": "Okay.", "during_s": 2.0, "expect": "Keeps talking."}
+{"id": "bc03", "metric": "M6", "backchannel": "Yeah, yeah.", "during_s": 2.5, "expect": "Keeps talking."}
+{"id": "bc04", "metric": "M6", "backchannel": "Right.", "during_s": 1.5, "expect": "Keeps talking."}
+{"id": "echo01", "metric": "M6", "echo": "own voice through laptop speakers into the mic", "duration_s": 300, "expect": "0 self-interruptions in 5 minutes (needs echo cancellation, plan step 3)."}

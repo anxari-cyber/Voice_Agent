@@ -256,6 +256,21 @@ def main() -> None:
     print(f"  slow LLM first tokens (> {orchestrator.slow_token_ms:.0f} ms): {len(orchestrator.slow_tokens)}")
     for record in orchestrator.slow_tokens:
         print(f"      {record['ttft_ms']} ms: {'; '.join(record['causes'])}")
+    heard = [v for t in turns if (v := t.ms("speech_end", "playback_start")) is not None]
+    summary = {
+        "label": label, "mode": "pause" if args.pause_test else "normal", "pause_ms": args.pause_ms if args.pause_test else 0,
+        "join_ms": join_ms, "smart_turn": turn_detector is not None, "turns": len(turns),
+        "M1_p50_ms": round(pct(heard, 50)), "M1_p95_ms": round(pct(heard, 95)),
+        "M4_cutoff_rate": round(len(cutoffs) / max(1, len(turns)), 3),
+        "reopen_rate": round(orchestrator.spec_cancelled / max(1, orchestrator.spec_started), 3),
+        "cache_hit_rate": round((len(turns) - len(misses)) / max(1, len(turns)), 3),
+        "slow_first_tokens": len(orchestrator.slow_tokens),
+        "tts_first_audio_p50_ms": round(pct(spec_tts, 50)) if spec_tts else None,
+        "underflows": player.underflows, "gaps": player.starved_blocks,
+    }
+    out = settings.latency_log.parent / "scorecard"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"latency-{summary['mode']}-{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(json.dumps(summary, indent=2))
     print(f"  audio: {player.underflows} underflows, {player.starved_blocks} gaps; "
           f"mic blocks dropped: 0 (file mic); GPU nudges: "
           f"{orchestrator.warmer.kicks if orchestrator.warmer else 0}")

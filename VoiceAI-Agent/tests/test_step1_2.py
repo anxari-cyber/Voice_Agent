@@ -349,7 +349,7 @@ def test_block_trimming_keeps_the_prompt_prefix_stable() -> None:
         memory.add_user(f"question {i} with a few more words in it")
         memory.add_assistant("an answer that is about as long as a normal spoken reply would be")
         firsts.append(memory.messages(budget)[0]["content"])
-    changes = sum(1 for a, b in zip(firsts, firsts[1:]) if a != b)
+    changes = sum(1 for i in range(1, len(firsts)) if firsts[i] != firsts[i - 1])
     assert memory.trims >= 2
     assert changes == memory.trims  # the start only moves when a block is trimmed, not every turn
     assert changes < 60 / 4

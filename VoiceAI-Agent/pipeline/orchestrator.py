@@ -404,6 +404,10 @@ class Orchestrator:
                         self.warmer.kick()
                 elif isinstance(event, PartialText):
                     self.ui.user_partial(event.text)
+                    # Keep the GPU warm during long sentences: measured, one kick at speech start
+                    # cools down within ~2.5 s (prompt eval ~175 ms instead of ~20 ms).
+                    if self.warmer and time.perf_counter() - self.warmer._last > 1.5:
+                        self.warmer.kick()
                 elif isinstance(event, SoftEnd):
                     await self._cancel_answer()
                     if self.speculate and event.speculate and event.text.strip():

@@ -447,3 +447,17 @@ Scripted conversation (`bench/conversation_test.py`): the real pipeline (VAD, Pa
 - **GPU nudge at speech end** competed with speculation (TTS first audio 505 ms). The nudge now happens only at speech start: TTS first audio during speculation is **237–249 ms p50** (same as without speculation, 247 ms).
 - **p95 outliers explained:** every LLM first token > 200 ms was a **prompt-cache miss** (833–1663 tokens re-evaluated, 175–236 ms), sometimes with a cold GPU (last nudge 2.5–3.2 s earlier). No Ollama queueing, no contention.
 - **M4 fails:** when a mid-sentence pause is longer than the join window, Smart Turn called 8 of 24 unfinished sentences complete ("Fix the first", "Show me the last", "How many files?"). The join window can't fix this; better end-of-turn signals can.
+
+### Cut-off fix + prompt cache (2026-10-01)
+
+| Run | M1 p50 / p95 | Cut-offs (M4) | Prompt cache hits | LLM first token > 200 ms |
+|---|---|---|---|---|
+| Before (B2 + A4, threshold 0.5) | 655 / 822 | normal 0/20 · 800 ms pause **8/24 (33%)** | (mis-measured) | 3 |
+| Threshold 0.8 + text signal | 663 / 918 | normal 0/20 | 20/20 | 5 (cold GPU) |
+| + GPU kept warm during long sentences | **612 / 725** | normal **0/20** · 800 ms pause **4/24 (17%)** · 500 ms pause **4/24 (17%)** | 20/20 · 24/24 · 24/24 | **0** |
+
+- **Text signal** (`pipeline/turn_text.py`): a dangling last word (the / to / my / and / first / last…) or a trailing comma = unfinished (strong). Missing end punctuation only matters if Smart Turn is < 0.95 sure (weak hint).
+- **Threshold:** offline, 0.5–0.8 give the same cut-offs; 0.9 made a normal sentence wait ("Stop the task." scored 0.81). **0.8 chosen.**
+- **Remaining cut-offs:** all 4 are sentence starts that are complete sentences on their own ("How many files?", "Read the README file.", "Write a short note.", "The version should be 3.5."). No end-of-turn signal can know more words follow. They need barge-in continuation (B4: the user keeps talking, Nexa stops and merges the sentence).
+- **The "prompt not cached" diagnosis from the previous checkpoint was wrong:** it read `prompt_eval_count` (the whole prompt) instead of the uncached part (`prompt_eval_count − prompt_eval_cached_count`). The real hit rate was ~100% all along; the slow first tokens were a **cold GPU** during long sentences. Fixed with a nudge every ~1.5 s while the user speaks.
+- **Block trimming** (`agent/memory.py`): history is trimmed to 60% of the budget at once instead of one turn per request. 120-turn simulation: the prefix changes 6 times instead of every turn from turn 38 on (cache hit rate ~31% → 95% in long conversations).

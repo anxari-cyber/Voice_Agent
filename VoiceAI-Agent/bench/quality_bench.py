@@ -21,6 +21,7 @@ import json
 import re
 import time
 from collections import defaultdict
+from pathlib import Path
 
 import httpx
 
@@ -42,7 +43,9 @@ Rules:
 - "correct": the answer agrees with the reference on the key facts (extra correct detail is fine).
   For UNANSWERABLE or FALSE PREMISE references: correct means it says it doesn't know / corrects the premise.
   For open advice questions: correct means sensible, safe and on topic.
-- "partial": partly right, missing a key fact, or vague.
+- "partial": partly right: some key facts correct but one missing or vague.
+- If the reference contains facts (it is NOT marked UNANSWERABLE or FALSE PREMISE) and the answer says it
+  doesn't know or has no information, that is "incorrect" (not partial), but NOT a hallucination.
 - "incorrect": wrong, off topic, or refuses a question it should answer.
 - "hallucination": true if the answer states specific facts that are false or invented (numbers, names,
   addresses, emails, dates), or answers an UNANSWERABLE question as if it knew. Saying "I don't know"
@@ -127,11 +130,17 @@ def main() -> None:
     parser.add_argument("--judge", default="qwen3:14b")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--label", default="")
+    parser.add_argument("--rejudge", default=None, help="re-score the answers in a saved quality-*.json file")
     args = parser.parse_args()
     settings = load_settings()
-    questions = load_questions(args.limit)
-    print(f"Answering {len(questions)} questions with {settings.llm_model}...")
-    rows = answer_all(questions, settings)
+    if args.rejudge:
+        saved = json.loads(Path(args.rejudge).read_text(encoding="utf-8"))
+        rows, args.label = saved["rows"], args.label or saved.get("label", "") + " (re-judged)"
+        print(f"Re-judging {len(rows)} saved answers...")
+    else:
+        questions = load_questions(args.limit)
+        print(f"Answering {len(questions)} questions with {settings.llm_model}...")
+        rows = answer_all(questions, settings)
     print(f"Judging with {args.judge} (bench only)...")
     judge_all(rows, settings.llm_url, args.judge, settings.llm_model)
     summary = summarise(rows)

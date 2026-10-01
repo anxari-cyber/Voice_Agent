@@ -20,6 +20,7 @@ from typing import Protocol
 
 import numpy as np
 
+from pipeline.normalize import speakable
 from voice.tts import TTS
 
 
@@ -110,7 +111,7 @@ class TTSWorker:
             with self._lock:
                 clause = self.clauses[index]
                 clause.start_sample = self.total_samples
-            for chunk in self.tts.synthesize_stream(text):
+            for chunk in self.tts.synthesize_stream(speakable(text)):  # no emoji / markdown spoken
                 if generation != self._generation:
                     break
                 self.sink.play(chunk)

@@ -65,6 +65,7 @@ class TurnCommit:
     speech_end: float
     final_ready: float
     at: float
+    reason: str = ""  # why the turn ended when it did (smart turn / entity mode / max wait)
 
 
 @dataclass(frozen=True)

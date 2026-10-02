@@ -160,6 +160,31 @@ def create_engine(name: str, **kwargs: object) -> STTEngine:
     return engines[name](**kwargs)
 
 
+def _volatile(word: str) -> bool:
+    """Parakeet writes dictated numbers and spellings as one word that keeps growing
+    ("0312." -> "0312-445." -> "0312-445-6712."), so such a word is never settled."""
+    core = re.sub(r"[^\w@]", "", word)
+    if any(c.isdigit() for c in core) or "@" in core:
+        return True
+    return (len(core) == 1 and core.isalpha()) or core.lower() in ("at", "dot")
+
+
+def _regressed(words: list[Word], previous: list[Word]) -> bool:
+    """A decode that ends before the last word the previous hypothesis heard has lost words
+    (Parakeet can return an empty or truncated result for a trimmed clip with a long pause)."""
+    if not previous:
+        return False
+    return not words or words[-1].start < previous[-1].start - 0.1
+
+
+def stable_prefix(words: list[Word]) -> int:
+    """How many leading words may be confirmed: everything before the first volatile word."""
+    for index, word in enumerate(words):
+        if _volatile(word.text):
+            return index
+    return len(words)
+
+
 def join_words(texts: list[str]) -> str:
     """Join words into text. A "word" that starts with punctuation (".py", ",") attaches to the
     previous word without a space, like the decoder's own text output ("settings.py")."""
@@ -298,10 +323,16 @@ class StreamingSTT:
             window_start = self._window_start
             audio = None if reusable else self._audio(window_start)
             prefix = list(self._prefix)
+            previous = list(self._previous)
         if not reusable:
             if self.timed:
-                words = [w.text for w in self._decode_window(self.final_engine, audio, window_start)]
+                decoded = self._decode_window(self.final_engine, audio, window_start)
                 mode = "tail" if window_start > 0 else "window"
+                if window_start > 0 and _regressed(decoded, previous):
+                    # Parakeet sometimes returns nothing for a trimmed clip: decode it all again
+                    decoded = self.final_engine.transcribe_words(self.audio())
+                    prefix, mode = [], "full-retry"
+                words = [w.text for w in decoded]
             else:
                 words = [self.final_engine.transcribe(audio)]
                 mode = "full"
@@ -364,9 +395,12 @@ class StreamingSTT:
         with self._lock:
             if generation != self._generation or window_start != self._window_start:
                 return  # stale: the utterance ended/restarted, or the window moved meanwhile
+            if _regressed(words, self._previous):
+                return  # the decoder dropped words it had heard before: keep the last hypothesis
             agreed = _agreement(self._previous, words)
             self._confirmed_in_window = max(self._confirmed_in_window,
-                                            min(agreed, settled_words(words, end / SAMPLE_RATE)))
+                                            min(agreed, settled_words(words, end / SAMPLE_RATE),
+                                                stable_prefix(words)))
             self._previous = words
             self._last_hypothesis_end = end
             self.partial_text = join_words([*self._prefix, *(w.text for w in words)])

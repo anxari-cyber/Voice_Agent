@@ -192,3 +192,20 @@ def test_join_words_attaches_leading_punctuation_like_the_decoder() -> None:
     words = words_from_tokens(tokens, stamps)
     assert join_words([w.text for w in words]) == "made to settings.py."
     assert join_words(["Hello", ",", "world", '"quoted"']) == 'Hello, world "quoted"'
+
+
+class BlankTrimmedEngine(FakeTimedEngine):
+    """Imitates Parakeet returning nothing for a trimmed clip once the utterance is long."""
+
+    def transcribe_words(self, audio: np.ndarray) -> list[Word]:
+        if audio.size and audio[0] > 0 and float(audio[-1]) / SAMPLE_RATE > 6.0:
+            return []
+        return super().transcribe_words(audio)
+
+
+def test_a_blank_trimmed_decode_does_not_lose_words() -> None:
+    stt = StreamingSTT(BlankTrimmedEngine(), synchronous=True, trim_after_s=2.0)
+    feed_all(stt, utterance(SPEECH_END + 0.2))
+    assert stt._window_start > 0  # trimmed, so the blank decodes happened
+    assert stt.finish(int(SPEECH_END * SAMPLE_RATE)) == " ".join(SCRIPT)
+    assert stt.last_final["mode"] == "full-retry"

@@ -43,7 +43,8 @@ def load(path: Path, run: str | None) -> dict[tuple[str, int], dict[str, float]]
 
 
 def report(turns: dict[tuple[str, int], dict[str, float]]) -> str:
-    lines = [f"{'Stage':<40} {'n':>4} {'p50 ms':>8} {'p95 ms':>8} {'max ms':>8}"]
+    """Per stage: n, min, p50, p90, p95, p99, max (ms). p99 needs ~100 turns to mean anything."""
+    lines = [f"{'Stage':<40} {'n':>4} {'min':>6} {'p50':>6} {'p90':>6} {'p95':>6} {'p99':>6} {'max':>6}  (ms)"]
     for label, start, end in STAGES:
         gaps = [
             (events[end] - events[start]) * 1000
@@ -53,10 +54,8 @@ def report(turns: dict[tuple[str, int], dict[str, float]]) -> str:
         if not gaps:
             continue
         values = np.array(gaps)
-        lines.append(
-            f"{label:<40} {len(values):>4} {np.percentile(values, 50):>8.0f} "
-            f"{np.percentile(values, 95):>8.0f} {values.max():>8.0f}"
-        )
+        cells = " ".join(f"{np.percentile(values, q):>6.0f}" for q in (0, 50, 90, 95, 99, 100))
+        lines.append(f"{label:<40} {len(values):>4} {cells}")
     return "\n".join(lines)
 
 

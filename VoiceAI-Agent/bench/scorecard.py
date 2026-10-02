@@ -22,7 +22,7 @@ from config.settings import PROJECT_DIR
 
 DIR = PROJECT_DIR / "logs" / "scorecard"
 HISTORY = DIR / "history.jsonl"
-SNAPSHOT_KEYS = ("M1_p50_ms", "M1_p95_ms", "M4_cutoff_rate", "M8_quality", "M9_hallucination", "M3_wer")
+SNAPSHOT_KEYS = ("M1_p50_ms", "M1_p95_ms", "M1_p99_ms", "M4_entity_cutoff_rate", "entity_p50_ms", "M4_cutoff_rate", "M8_quality", "M9_hallucination", "M3_wer")
 
 
 def latest(pattern: str, where=lambda data: True) -> tuple[dict | None, str]:
@@ -37,11 +37,17 @@ def collect() -> dict:
     normal, normal_file = latest("latency-normal-*.json")
     pause, pause_file = latest("latency-pause-*.json", lambda d: d.get("pause_ms") == 800)
     quality, quality_file = latest("quality-*.json")
-    snap: dict = {"time": time.strftime("%Y-%m-%d %H:%M"), "sources": [f for f in (normal_file, pause_file, quality_file) if f]}
+    entity, entity_file = latest("latency-entity-*.json")
+    snap: dict = {"time": time.strftime("%Y-%m-%d %H:%M"),
+                  "sources": [f for f in (normal_file, pause_file, entity_file, quality_file) if f]}
     if normal:
         snap.update(M1_p50_ms=normal["M1_p50_ms"], M1_p95_ms=normal["M1_p95_ms"],
                     cache_hit_rate=normal.get("cache_hit_rate"), slow_first_tokens=normal.get("slow_first_tokens"),
-                    normal_cutoffs=normal["M4_cutoff_rate"])
+                    normal_cutoffs=normal["M4_cutoff_rate"], M1_p99_ms=normal.get("M1_p99_ms"),
+                    distribution_ms=normal.get("distribution_ms"), normal_turns=normal.get("turns"))
+    if entity:
+        snap.update(M4_entity_cutoff_rate=entity["M4_cutoff_rate"], entity_p50_ms=entity["M1_p50_ms"],
+                    entity_stt_lost_rate=entity.get("stt_lost_rate"))
     if pause:
         snap["M4_cutoff_rate"] = pause["M4_cutoff_rate"]
     if quality:
@@ -78,6 +84,7 @@ def regressions(now: dict, before: dict | None) -> list[str]:
         flags.append(f"❌ M8 answer quality got worse: {before['M8_quality']:.0%} -> {now['M8_quality']:.0%} (limit 5 points)")
     worse("M9_hallucination", 0.02, False, "M9 hallucination rate")
     worse("M4_cutoff_rate", 0.02, False, "M4 cut-off rate")
+    worse("M4_entity_cutoff_rate", 0.02, False, "M4 entity cut-off rate")
     return flags
 
 
@@ -91,9 +98,12 @@ def table(now: dict, before: dict | None) -> str:
     rows = [
         ("M1", "Turn latency p50", now.get("M1_p50_ms"), "ms", "< 500 ms", lambda v: v < 500),
         ("M1", "Turn latency p95", now.get("M1_p95_ms"), "ms", "< 800 ms", lambda v: v < 800),
+        ("M1", "Turn latency p99", now.get("M1_p99_ms"), "ms", "< 1200 ms", lambda v: v < 1200),
         ("M2", "Perceived latency (filler)", None, "ms", "~250-300 ms", None),
         ("M3", "WER, your voice", now.get("M3_wer"), "%", "< 5%", lambda v: v < 0.05),
         ("M4", "Cut-offs (800 ms mid-sentence pause)", now.get("M4_cutoff_rate"), "%", "< 2%", lambda v: v < 0.02),
+        ("M4", "Cut-offs while dictating (entity mode)", now.get("M4_entity_cutoff_rate"), "%", "< 2%", lambda v: v < 0.02),
+        ("M4", "Dictated words lost by streaming STT (info)", now.get("entity_stt_lost_rate"), "%", "0%", lambda v: v == 0),
         ("M5", "Barge-in stop time", None, "ms", "< 150 ms", None),
         ("M6", "False interruptions (speakers, 5 min)", None, "", "0", None),
         ("M7", "Barge-in recovery", None, "%", "> 90%", None),
@@ -108,7 +118,9 @@ def table(now: dict, before: dict | None) -> str:
     keys = {"M1": "M1_p50_ms", "M3": "M3_wer", "M4": "M4_cutoff_rate", "M8": "M8_quality", "M9": "M9_hallucination"}
     lines = ["| # | Metric | Now | Previous | Target | Status |", "|---|---|---|---|---|---|"]
     for metric, name, value, kind, target, ok in rows:
-        key = "M1_p95_ms" if name.endswith("p95") else keys.get(metric)
+        key = ("M1_p95_ms" if name.endswith("p95") else "M1_p99_ms" if name.endswith("p99")
+               else "M4_entity_cutoff_rate" if "entity" in name
+               else "entity_stt_lost_rate" if "streaming STT" in name else keys.get(metric))
         prev = before.get(key) if before and key else None
         if value is None:
             status = f"⏳ {pending.get(metric, 'not measured')}"
@@ -127,6 +139,10 @@ def main() -> None:
               table(now, before), ""]
     if now.get("quality_by_category"):
         report.append("Answer quality by category: " + ", ".join(f"{c} {v:.0%}" for c, v in now["quality_by_category"].items()))
+    if now.get("distribution_ms"):
+        d = now["distribution_ms"]
+        report.append(f"Turn latency distribution ({now.get('normal_turns')} turns): "
+                      + "  ".join(f"{k} {v}" for k, v in d.items()) + " ms")
     flags = regressions(now, before)
     report.append("\nRegression check: " + ("\n  ".join(["", *flags]) if flags else
                                             ("✅ nothing got worse" if before else "first scorecard (no reference yet)")))

@@ -133,7 +133,8 @@ def build_engine(
                              join_window_ms=settings.join_window_ms, latency=latency,
                              min_speech_ms=settings.min_speech_ms, on_ignored=on_ignored,
                              utterance_log=utterances, turn_detector=turn_detector,
-                             max_wait_ms=settings.smart_turn_max_wait_ms)
+                             max_wait_ms=settings.smart_turn_max_wait_ms,
+                             entity_wait_ms=settings.entity_wait_ms, entity_max_ms=settings.entity_max_ms)
     audio.on_mic_change = frontend.reset_audio
     orchestrator = Orchestrator(frontend, llm, builder, Memory(), tts, player, latency=latency,
                                 warmer=warmer, chunker_factory=ClauseChunker, ui=ui,

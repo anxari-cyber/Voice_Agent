@@ -22,6 +22,7 @@ import queue
 import threading
 import time
 import wave
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,7 @@ import numpy as np
 from agent.llm import OllamaLLM
 from agent.memory import Memory
 from agent.prompt import PromptBuilder
+from bench.latency_stats import compact, distribution, explain, format_distribution, is_cut_off
 from config.settings import load_settings
 from metrics.latency import LatencyLog
 from pipeline.chunker import ClauseChunker
@@ -50,10 +52,16 @@ class FileMic:
         self._audio = np.zeros(0, dtype=np.float32)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._queued = self._fed = 0  # samples of real audio queued / played so far
+        self._marks: deque[int] = deque()  # where each command's last speech sample sits
+        self.speech_ends: list[float] = []  # when each command's speech really ended (perf_counter)
         threading.Thread(target=self._run, daemon=True).start()
 
     def say(self, audio: np.ndarray) -> None:
+        loud = np.flatnonzero(np.abs(audio) > 0.02)
         with self._lock:
+            self._marks.append(self._queued + int(loud[-1]) if loud.size else self._queued)
+            self._queued += len(audio)
             self._audio = np.concatenate([self._audio, audio])
 
     def read(self, timeout: float | None = None):
@@ -73,6 +81,10 @@ class FileMic:
                 time.sleep(delay)
             with self._lock:
                 block, self._audio = self._audio[:BLOCK], self._audio[BLOCK:]
+                self._fed += block.size
+                while self._marks and self._marks[0] < self._fed:
+                    self._marks.popleft()
+                    self.speech_ends.append(time.perf_counter())
             if block.size < BLOCK:
                 block = np.concatenate([block, np.zeros(BLOCK - block.size, dtype=np.float32)])
             try:
@@ -109,7 +121,11 @@ def load_commands(folder: Path) -> list[tuple[str, np.ndarray]]:
         with wave.open(str(folder / record["file"]), "rb") as file:
             audio = np.frombuffer(file.readframes(file.getnframes()), dtype=np.int16).astype(np.float32) / 32768
         commands.append((record["text"], audio))
+        FINAL_KEYS[record["text"]] = record.get("final_key")
     return commands
+
+
+FINAL_KEYS: dict[str, str | None] = {}  # entity bench: text that only the last group contains
 
 
 def with_mid_pause(audio: np.ndarray, pause_s: float) -> np.ndarray | None:
@@ -167,6 +183,7 @@ def main() -> None:
     join_ms = args.join if args.join is not None else settings.join_window_ms
 
     stt = streaming_from_settings(settings)
+    references = {text: stt.final_engine.transcribe(audio) for text, audio in commands if FINAL_KEYS.get(text)}
     tts = kokoro_from_settings(settings)
     tts.warm_up()
     builder = PromptBuilder.from_file(settings.system_prompt_file, settings.llm_num_ctx, settings.llm_max_tokens)
@@ -180,7 +197,8 @@ def main() -> None:
                                             end_ms=settings.vad_end_ms),
                              stt, pre_roll_ms=settings.pre_roll_ms, join_window_ms=join_ms,
                              latency=latency, turn_detector=turn_detector,
-                             max_wait_ms=settings.smart_turn_max_wait_ms)
+                             max_wait_ms=settings.smart_turn_max_wait_ms,
+                             entity_wait_ms=settings.entity_wait_ms, entity_max_ms=settings.entity_max_ms)
     deadline = time.perf_counter() + args.minutes * 60 if args.minutes else None
     total = 10**6 if deadline else args.turns
     said = {"count": 0}
@@ -232,10 +250,12 @@ def main() -> None:
         heard = turn.ms("speech_end", "playback_start")
         print(f"  {i:2d}. heard {heard:5.0f} ms | You: {turn.user_text[:48]!r} -> {turn.answer[:50]!r}"
               + (f" | ERROR {turn.error}" if turn.error else ""))
-    print("  stage                p50      p95")
+    print("  stage                p50      p95      p99")
+    medians = {}
     for name, a, b in stages:
         values = [v for t in turns if (v := t.ms(a, b)) is not None]
-        print(f"  {name:<16} {pct(values, 50):6.0f} ms {pct(values, 95):6.0f} ms")
+        medians[name] = pct(values, 50)
+        print(f"  {name:<16} {pct(values, 50):6.0f} ms {pct(values, 95):6.0f} ms {pct(values, 99):6.0f} ms")
     spec_turns = [t for t in turns if t.speculative]
     spec_tts = [v for t in spec_turns if (v := t.ms("llm_first_token", "tts_first_audio")) is not None]
     print(f"  speculation: {orchestrator.spec_started} started, {orchestrator.spec_cancelled} cancelled "
@@ -244,12 +264,25 @@ def main() -> None:
           f"TTS 1st audio during speculation p50 {pct(spec_tts, 50):.0f} ms, p95 {pct(spec_tts, 95):.0f} ms")
     from metrics.wer import normalize  # "3.5" and "three point five" count the same
 
-    cutoffs = [(said, t.user_text) for said, t in zip(said_texts, turns)
-               if len(normalize(t.user_text).split()) < 0.7 * len(normalize(said).split())]
-    print(f"  cut-offs (answered before the sentence was finished): {len(cutoffs)}/{len(turns)} "
+    # A cut-off is a turn committed while the user was still speaking (timing, from the file mic).
+    # Words missing from a turn that was committed after the speech ended are an STT loss instead.
+    ends = mic.speech_ends
+    cutoffs = [(said, t.user_text) for i, (said, t) in enumerate(zip(said_texts, turns))
+               if i < len(ends) and t.commit < ends[i]]
+    lost = [(said, t.user_text) for i, (said, t) in enumerate(zip(said_texts, turns))
+            if not (i < len(ends) and t.commit < ends[i])
+            and is_cut_off(said, t.user_text, FINAL_KEYS.get(said), normalize, references.get(said))]
+    misheard = [said for said, ref in references.items() if compact(FINAL_KEYS[said]) not in compact(ref)]
+    if misheard:
+        print(f"  recognition misses (the one-shot decode lacks the last group too; judged on its last words): "
+              f"{len(misheard)}/{len(references)}")
+    print(f"  cut-offs (turn committed while still speaking): {len(cutoffs)}/{len(turns)} "
           f"({len(cutoffs) / max(1, len(turns)):.0%})")
     for said, heard in cutoffs[:5]:
         print(f"      said {said!r} -> answered {heard!r}")
+    print(f"  words lost by streaming STT (committed after the speech ended): {len(lost)}/{len(turns)}")
+    for said, heard in lost[:5]:
+        print(f"      said {said!r} -> heard {heard!r}")
     misses = [t for t in turns if t.prompt_tokens - t.prompt_cached > 100]
     print(f"  prompt cache: {len(turns) - len(misses)}/{len(turns)} hits"
           + (f"; misses at turns {[turns.index(t) + 1 for t in misses]}" if misses else ""))
@@ -257,11 +290,25 @@ def main() -> None:
     for record in orchestrator.slow_tokens:
         print(f"      {record['ttft_ms']} ms: {'; '.join(record['causes'])}")
     heard = [v for t in turns if (v := t.ms("speech_end", "playback_start")) is not None]
+    dist = distribution(heard)
+    print(f"  heard distribution over {len(heard)} turns: {format_distribution(dist)}"
+          + ("  (p99 needs >= 100 turns to be meaningful)" if len(heard) < 100 else ""))
+    slow = sorted(((v, i) for i, t in enumerate(turns) if (v := t.ms("speech_end", "playback_start")) is not None
+                   and v >= dist.get("p95", float("inf"))), reverse=True)
+    outliers = [{"turn": i + 1, "heard_ms": round(v), "text": turns[i].user_text[:60], "cause": explain(turns[i], medians)}
+                for v, i in slow]
+    print(f"  outliers (>= p95, {len(outliers)}):")
+    for o in outliers:
+        print(f"      turn {o['turn']}: {o['heard_ms']} ms {o['text']!r} -> {o['cause']}")
+    mode = "pause" if args.pause_test else ("entity" if args.folder == "entity" else "normal")
     summary = {
-        "label": label, "mode": "pause" if args.pause_test else "normal", "pause_ms": args.pause_ms if args.pause_test else 0,
+        "label": label, "mode": mode, "pause_ms": args.pause_ms if args.pause_test else 0,
         "join_ms": join_ms, "smart_turn": turn_detector is not None, "turns": len(turns),
         "M1_p50_ms": round(pct(heard, 50)), "M1_p95_ms": round(pct(heard, 95)),
+        "M1_p99_ms": round(pct(heard, 99)), "distribution_ms": {k: round(v) for k, v in dist.items()},
+        "outliers": outliers,
         "M4_cutoff_rate": round(len(cutoffs) / max(1, len(turns)), 3),
+        "stt_lost_rate": round(len(lost) / max(1, len(turns)), 3),
         "reopen_rate": round(orchestrator.spec_cancelled / max(1, orchestrator.spec_started), 3),
         "cache_hit_rate": round((len(turns) - len(misses)) / max(1, len(turns)), 3),
         "slow_first_tokens": len(orchestrator.slow_tokens),

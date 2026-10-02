@@ -37,6 +37,8 @@ from agent.memory import Memory
 from agent.prompt import PromptBuilder
 from metrics.latency import LatencyLog
 from pipeline.chunker import ClauseChunker
+from pipeline.entity import EntityState
+from pipeline.entity import analyse as analyse_entity
 from pipeline.events import (
     FinalText,
     PartialText,
@@ -70,6 +72,8 @@ class _Pending:
     speech_s: float = 0.0
     complete: bool | None = None  # Smart Turn verdict (None = not used)
     speculated: bool = False
+    entity: EntityState = field(default_factory=EntityState)
+    why: str = ""
 
 
 class AudioFrontEnd:
@@ -78,7 +82,8 @@ class AudioFrontEnd:
     def __init__(self, source: AudioSource, vad, stt, emit: Callable[[object], None] | None = None,
                  pre_roll_ms: int = 500, join_window_ms: int = 700, latency: LatencyLog | None = None,
                  min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None,
-                 utterance_log=None, turn_detector=None, max_wait_ms: int = 1600):
+                 utterance_log=None, turn_detector=None, max_wait_ms: int = 1600,
+                 entity_wait_ms: int = 1200, entity_max_ms: int = 2500):
         self.source = source
         self.vad = vad
         self.stt = stt
@@ -92,6 +97,9 @@ class AudioFrontEnd:
         self.utterance_log = utterance_log  # optional diagnostics (metrics/utterance_log.py)
         self.turn_detector = turn_detector  # Smart Turn (voice/turn_detector.py) or None
         self.max_wait = max_wait_ms / 1000  # cap when Smart Turn says "not finished"
+        self.entity_wait = entity_wait_ms / 1000  # entity mode: silence needed to end the turn
+        self.entity_max = entity_max_ms / 1000  # entity mode, pause right after a digit group
+        self.entity_context = ""  # Nexa's last answer (did it ask for a number / email / ...?)
         self.listening = threading.Event()
         self.listening.set()
         self.muted = False  # user pressed "mute": audio is ignored, nothing is heard
@@ -131,6 +139,15 @@ class AudioFrontEnd:
                          ignored=reason or "", mode=self.stt.last_final.get("mode", ""))
             except OSError:
                 pass  # diagnostics must never break listening
+
+    def _wait_for(self, pending: _Pending) -> float:
+        """Silence needed before this turn commits. Entity mode overrides Smart Turn."""
+        entity = pending.entity
+        if entity.kind:
+            if entity.complete:
+                return self.join_window
+            return self.entity_max if entity.trailing else self.entity_wait
+        return self.max_wait if pending.complete is False else self.join_window
 
     def _mark(self, event: str, at: float | None = None, **extra) -> None:
         if self.latency:
@@ -227,6 +244,12 @@ class AudioFrontEnd:
                                 self.turn_detector = None  # fall back to the silence-only rule
                                 self.on_ignored("", f"Smart Turn failed ({error}); using the silence rule")
                         pending.complete, why = turn_complete(text, smart)
+                        pending.entity = analyse_entity(text, self.entity_context)
+                        if pending.entity.kind:
+                            why = f"entity mode ({pending.entity.kind}" + (
+                                ", looks complete)" if pending.entity.complete else
+                                ", after a group)" if pending.entity.trailing else ")")
+                    pending.why = why
                     pending.speculated = speculate
                     self._mark("turn_soft_end", complete=pending.complete, why=why,
                                probability=None if probability is None else round(probability, 3))
@@ -236,7 +259,7 @@ class AudioFrontEnd:
                 shown = self.stt.partial_text
                 self.emit(PartialText(shown))
 
-            wait = self.max_wait if pending and pending.complete is False else self.join_window
+            wait = self._wait_for(pending) if pending else self.join_window
             if pending and arrived - pending.speech_end >= wait:
                 reason = ignore_reason(pending.text, pending.speech_s, self.min_speech_s)
                 self._save_utterance(pending, reason)
@@ -248,8 +271,9 @@ class AudioFrontEnd:
                     continue
                 now = time.perf_counter()
                 self.listening.clear()  # the orchestrator resumes listening after the answer
-                self._mark("turn_commit", at=now)
-                self.emit(TurnCommit(pending.text, pending.speech_end, pending.final_ready, now))
+                self._mark("turn_commit", at=now, why=pending.why)
+                self.emit(TurnCommit(pending.text, pending.speech_end, pending.final_ready, now,
+                                     reason=pending.why))
                 pending, gap = None, []
 
 
@@ -268,6 +292,8 @@ class TurnStats:
     error: str = ""
     interrupted: bool = False
     speculative: bool = False  # the answer was prepared before the turn was committed
+    commit_reason: str = ""  # why the turn ended when it did
+    slow_cause: str = ""  # why the LLM's first token was slow (if it was)
     prompt_tokens: int = 0  # Ollama prompt_eval_count (whole prompt)
     prompt_cached: int = 0  # ... of which came from the prompt cache
     spoken_s: float = 0.0  # seconds of speech that reached the sound card
@@ -570,8 +596,9 @@ class Orchestrator:
                 self.builder.calibrate(messages, stream.stats)
         except LLMError as error_:
             error = str(error_)
+        slow_cause = ""
         if first_token is not None and (first_token - requested) * 1000 > self.slow_token_ms:
-            self._explain_slow_token(requested, first_token, stream, context)
+            slow_cause = "; ".join(self._explain_slow_token(requested, first_token, stream, context)["causes"])
         self.worker.wait_idle(60)
         if not gate.decided.wait(30):  # no commit / reopen came: never keep a held answer
             gate.discard()
@@ -591,6 +618,8 @@ class Orchestrator:
         stats.events = dict(self._events)
         stats.events["llm_request"] = requested
         stats.speculative = answer.speculative
+        stats.commit_reason = commit.reason if commit else ""
+        stats.slow_cause = slow_cause
         stats.prompt_tokens = (stream.stats or {}).get("prompt_eval_count", 0)
         stats.prompt_cached = (stream.stats or {}).get("prompt_eval_cached_count", 0)
         stats.spoken_s = self.player.played_samples / getattr(self.player, "sample_rate", 24_000)
@@ -598,6 +627,8 @@ class Orchestrator:
         if device is not None and getattr(self.player, "is_open", True):
             stats.speaker = device.label
         heard = self.worker.heard_text(self.player.played_samples) or stats.answer
+        if hasattr(self.frontend, "entity_context"):
+            self.frontend.entity_context = heard  # did Nexa just ask for a number / email / ...?
         self.memory.add_user(answer.text)
         if heard:
             self.memory.add_assistant(heard)
@@ -614,7 +645,7 @@ class Orchestrator:
             "open_requests": len(active) if active is not None else 0,
         }
 
-    def _explain_slow_token(self, requested: float, first_token: float, stream, context: dict) -> None:
+    def _explain_slow_token(self, requested: float, first_token: float, stream, context: dict) -> dict:
         stats = getattr(stream, "stats", {}) or {}
         causes = []
         load_ms = stats.get("load_duration", 0) / 1e6
@@ -638,3 +669,4 @@ class Orchestrator:
         record = {"ttft_ms": round((first_token - requested) * 1000), "causes": causes}
         self.slow_tokens.append(record)
         self._mark("llm_slow", at=first_token, **record)
+        return record

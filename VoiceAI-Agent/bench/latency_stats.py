@@ -40,8 +40,13 @@ def explain(turn, medians: dict[str, float]) -> str:
     if not excess:
         return "no stage data"
     extra, name, value = max(excess)
+    reason = getattr(turn, "commit_reason", "")
+    if reason.startswith("entity mode") and name in ("join wait", "queue->play"):
+        # held on purpose for a number / email / spelling: not a speed problem
+        wait = turn.ms("speech_end", "turn_commit")
+        return f"entity wait {wait:.0f} ms by design: {reason}" if wait is not None else f"entity wait: {reason}"
     cause = f"{name} {value:.0f} ms (+{extra:.0f} over its median)"
-    if name == "join wait" and getattr(turn, "commit_reason", ""):
+    if name == "join wait" and reason:
         cause += f": {turn.commit_reason}"
     elif name == "LLM 1st token" and getattr(turn, "slow_cause", ""):
         cause += f": {turn.slow_cause}"

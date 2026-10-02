@@ -31,7 +31,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Protocol
@@ -64,6 +64,21 @@ def settled_words(words: list[Word], end_s: float) -> int:
 class Word:
     text: str
     start: float  # seconds from the start of the decoded audio (or utterance, see below)
+    # Decoder confidence (token log-probabilities, 0 = sure): the lowest of the word's tokens and
+    # its last token (end punctuation like "." is part of the word). Not used for equality.
+    low: float = field(default=0.0, compare=False)
+    tail: float = field(default=0.0, compare=False)
+
+
+def end_confidence(words: list[Word]) -> float | None:
+    """How sure the decoder is about the end of the transcript (log-probability, 0 = sure).
+    With end punctuation it's the punctuation token (measured 2026-10-02: >= -0.02 on 20 full
+    sentences, mostly -0.1 to -0.8 when the audio was cut mid-sentence); without, the lowest
+    token of the last word (a word cut in half: "Stop the t" -0.59, "Open my pro" -1.31)."""
+    if not words:
+        return None
+    last = words[-1]
+    return last.tail if last.text.endswith((".", "?", "!")) else last.low
 
 
 class STTEngine(Protocol):
@@ -121,22 +136,28 @@ class ParakeetSTT:
         if audio.size < SAMPLE_RATE * MIN_DECODE_S:
             return []
         result = self._timed.recognize(audio, sample_rate=SAMPLE_RATE)
-        return words_from_tokens(result.tokens or [], result.timestamps or [])
+        return words_from_tokens(result.tokens or [], result.timestamps or [], getattr(result, "logprobs", None))
 
 
-def words_from_tokens(tokens: list[str], timestamps: list[float]) -> list[Word]:
+def words_from_tokens(tokens: list[str], timestamps: list[float],
+                      logprobs: list[float] | None = None) -> list[Word]:
     """Join sub-word tokens into words. A token starting with a space begins a new word."""
     words: list[Word] = []
-    text, start = "", 0.0
-    for token, stamp in zip(tokens, timestamps):
+    text, start, probs = "", 0.0, []
+    logprobs = logprobs if logprobs and len(logprobs) == len(tokens) else [0.0] * len(tokens)
+
+    def add() -> None:
+        if text.strip():
+            words.append(Word(text.strip(), start, min(probs, default=0.0), probs[-1] if probs else 0.0))
+
+    for token, stamp, prob in zip(tokens, timestamps, logprobs):
         if token.startswith(" ") or not text:
-            if text.strip():
-                words.append(Word(text.strip(), start))
-            text, start = token, stamp
+            add()
+            text, start, probs = token, stamp, []
         else:
             text += token
-    if text.strip():
-        words.append(Word(text.strip(), start))
+        probs.append(float(prob))
+    add()
     return words
 
 
@@ -318,7 +339,7 @@ class StreamingSTT:
             self._generation += 1  # a partial still running is now stale: its result is ignored
             reusable = self.timed and self._previous and self._last_hypothesis_end >= end
             if reusable:
-                words = [w.text for w in self._previous]
+                decoded = list(self._previous)
                 mode = "reused"
             window_start = self._window_start
             audio = None if reusable else self._audio(window_start)
@@ -332,15 +353,15 @@ class StreamingSTT:
                     # Parakeet sometimes returns nothing for a trimmed clip: decode it all again
                     decoded = self.final_engine.transcribe_words(self.audio())
                     prefix, mode = [], "full-retry"
-                words = [w.text for w in decoded]
             else:
-                words = [self.final_engine.transcribe(audio)]
+                decoded = [Word(self.final_engine.transcribe(audio), 0.0)]
                 mode = "full"
-        text = join_words([*prefix, *words])
+        text = join_words([*prefix, *(w.text for w in decoded)])
         self.partial_text = text
         self.last_final = {"mode": mode, "decoded_s": 0.0 if reusable else len(audio) / SAMPLE_RATE,
                            "ms": (time.perf_counter() - started) * 1000,
-                           "utterance_s": self._samples / SAMPLE_RATE}
+                           "utterance_s": self._samples / SAMPLE_RATE,
+                           "end_logprob": end_confidence(decoded) if self.timed else None}
         return text
 
     def cancel(self) -> None:
@@ -377,7 +398,7 @@ class StreamingSTT:
                        anchor: list[Word] | None = None) -> list[Word]:
         """Decode the window; return words with utterance times, aligned on the anchor."""
         offset = window_start / SAMPLE_RATE
-        words = [Word(w.text, w.start + offset) for w in engine.transcribe_words(audio)]
+        words = [replace(w, start=w.start + offset) for w in engine.transcribe_words(audio)]
         anchor = self._anchor if anchor is None else anchor
         if window_start == 0 or not anchor:
             return words

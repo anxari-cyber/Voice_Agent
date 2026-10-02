@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     smart_turn_threshold: float = 0.8  # best of 0.5-0.9 (2026-10-01): 0 normal sentences slowed
     smart_turn_max_wait_ms: int = 1600  # sentence judged unfinished: answer anyway after this silence
     entity_wait_ms: int = 1200  # numbers / emails / addresses: silence needed to end the turn
-    entity_max_ms: int = 2500  # ... when the pause comes right after a digit group or letter
+    entity_max_ms: int = 1800  # ... when the pause comes right after a digit group or letter
     speculate: bool = True  # prepare the answer during the wait, play it only on commit
 
     latency_log: Path = Path("logs/latency.jsonl")

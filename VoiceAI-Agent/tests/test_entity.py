@@ -51,7 +51,7 @@ def test_context_from_nexas_question() -> None:
 
 def frontend() -> AudioFrontEnd:
     return AudioFrontEnd(source=None, vad=None, stt=None, join_window_ms=500, max_wait_ms=1600,
-                         entity_wait_ms=1200, entity_max_ms=2500)
+                         entity_wait_ms=1200, entity_max_ms=1800)
 
 
 def test_wait_times() -> None:
@@ -63,7 +63,7 @@ def test_wait_times() -> None:
     group = _Pending("My number is 0300", 0, 0, complete=True, entity=EntityState("digits", True, False))
     address = _Pending("House 12, Gulshan, Karachi.", 0, 0, complete=True, entity=EntityState("address", False))
     done = _Pending("... 2469.", 0, 0, complete=True, entity=EntityState("digits", False, True))
-    assert f._wait_for(group) == 2.5 and f._wait_for(address) == 1.2 and f._wait_for(done) == 0.5
+    assert f._wait_for(group) == 1.8 and f._wait_for(address) == 1.2 and f._wait_for(done) == 0.5
 
 
 def test_field_being_given_and_pause_breaks_open_entity_mode() -> None:
@@ -91,3 +91,18 @@ def test_glued_spelled_letters_keep_the_turn_open() -> None:
     state = analyse("The city is spelled KA.")
     assert state.kind == "spelling" and state.trailing
     assert analyse("My name is spelled").kind == "spelling"
+
+
+@pytest.mark.parametrize("text", [
+    "Send it to info at iak dot ngo.", "Write to Ahmed at Outlook.com.", "My CNIC is 42101-1234567-1",
+    "The pin code is 19.87", "My OTP is 123 456",
+])
+def test_more_entities_look_complete(text: str) -> None:
+    assert analyse(text).complete, text
+
+
+@pytest.mark.parametrize("text", ["My CNIC is 42101-1234567", "The pin code is 19.", "Write to Ahmed. At Outlook.",
+                                  "My OTP is 123"])
+def test_partial_entities_stay_open(text: str) -> None:
+    state = analyse(text)
+    assert state.kind and not state.complete, text

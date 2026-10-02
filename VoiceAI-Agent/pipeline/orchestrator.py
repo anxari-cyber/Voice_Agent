@@ -83,7 +83,7 @@ class AudioFrontEnd:
                  pre_roll_ms: int = 500, join_window_ms: int = 700, latency: LatencyLog | None = None,
                  min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None,
                  utterance_log=None, turn_detector=None, max_wait_ms: int = 1600,
-                 entity_wait_ms: int = 1200, entity_max_ms: int = 2500):
+                 entity_wait_ms: int = 1200, entity_max_ms: int = 1800):
         self.source = source
         self.vad = vad
         self.stt = stt
@@ -243,7 +243,7 @@ class AudioFrontEnd:
                             except Exception as error:  # noqa: BLE001 - never let it stop listening
                                 self.turn_detector = None  # fall back to the silence-only rule
                                 self.on_ignored("", f"Smart Turn failed ({error}); using the silence rule")
-                        pending.complete, why = turn_complete(text, smart)
+                        pending.complete, why = turn_complete(text, smart, end_logprob=info.get("end_logprob"))
                         pending.entity = analyse_entity(text, self.entity_context)
                         if pending.entity.kind:
                             why = f"entity mode ({pending.entity.kind}" + (

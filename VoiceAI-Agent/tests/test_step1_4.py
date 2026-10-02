@@ -209,3 +209,14 @@ def test_a_blank_trimmed_decode_does_not_lose_words() -> None:
     assert stt._window_start > 0  # trimmed, so the blank decodes happened
     assert stt.finish(int(SPEECH_END * SAMPLE_RATE)) == " ".join(SCRIPT)
     assert stt.last_final["mode"] == "full-retry"
+
+
+def test_words_carry_decoder_confidence() -> None:
+    from voice.stt import end_confidence
+    words = words_from_tokens([" Stop", " the", " t", "ask", "."], [0.0, 0.3, 0.5, 0.6, 0.8],
+                              [-0.01, 0.0, -0.4, -0.1, -0.02])
+    assert [w.text for w in words] == ["Stop", "the", "task."]
+    assert words[-1].low == -0.4 and words[-1].tail == -0.02
+    assert end_confidence(words) == -0.02  # with end punctuation: the punctuation token
+    assert end_confidence(words[:2]) == 0.0 and end_confidence([]) is None
+    assert words_from_tokens([" Hi"], [0.0]) == [Word("Hi", 0.0)]  # no logprobs: sure

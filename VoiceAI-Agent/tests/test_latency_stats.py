@@ -27,7 +27,7 @@ def test_outliers_are_explained_by_their_slowest_stage() -> None:
                      events={"llm_first_token": 3.55, "tts_first_audio": 3.8, "playback_start": 3.81})
     turn.commit_reason = "entity mode (digits, after a group)"
     medians = {"STT final": 270, "join wait": 240, "LLM 1st token": 50, "TTS 1st audio": 245, "queue->play": 10}
-    assert explain(turn, medians).startswith("join wait 2230 ms (+1990 over its median): entity mode")
+    assert explain(turn, medians) == "entity wait 2500 ms by design: entity mode (digits, after a group)"
     slow = TurnStats("hi", speech_end=1.0, final_ready=1.27, commit=1.5,
                      events={"llm_first_token": 1.95, "tts_first_audio": 2.2, "playback_start": 2.21})
     slow.slow_cause = "cold GPU (last nudge 3.2 s before)"
@@ -46,4 +46,13 @@ def test_speculative_audio_waiting_for_the_commit_is_blamed_on_the_join_wait() -
                      events={"llm_first_token": 1.5, "tts_first_audio": 1.75, "playback_start": 3.61})
     turn.commit_reason = "entity mode (digits, after a group)"
     medians = {"STT final": 370, "join wait": 820, "LLM 1st token": -700, "TTS 1st audio": 250, "queue->play": 480}
-    assert explain(turn, medians).startswith("join wait 2220 ms")
+    assert explain(turn, medians).startswith("entity wait 2600 ms by design")
+
+
+def test_entity_wait_is_not_blamed_on_synthesis() -> None:
+    turn = TurnStats("The city is spelled K-A-R-A-C-H-I.", speech_end=10.0, final_ready=10.3, commit=12.2)
+    turn.events = {"llm_first_token": 10.4, "tts_first_audio": 10.7, "playback_start": 12.21}
+    turn.commit_reason = "entity mode (spelling, after a group)"
+    medians = {"STT final": 300, "join wait": 500, "LLM 1st token": -100, "TTS 1st audio": 300, "queue->play": 10}
+    cause = explain(turn, medians)
+    assert cause.startswith("entity wait 2200 ms by design") and "GPU" not in cause

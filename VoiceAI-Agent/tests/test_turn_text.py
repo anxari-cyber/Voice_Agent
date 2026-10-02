@@ -34,4 +34,23 @@ def test_strong_signal_overrides_smart_turn_and_works_without_it() -> None:
     assert turn_complete("Fix the first", (True, 0.99)) == (False, "ends on 'first'")
     assert turn_complete("Fix the first", None)[0] is False
     assert turn_complete("Fix the bug.", None)[0] is None  # no Smart Turn: the silence rule decides
-    assert turn_complete("Fix the bug.", (False, 0.2))[0] is False
+    assert turn_complete("Fix the bug.", (False, 0.1))[0] is False
+
+
+@pytest.mark.parametrize("text", ["Stop.", "Stop the task.", "Cancel that.", "Never mind.", "stop", "Pause"])
+def test_stop_and_cancel_are_always_fast(text: str) -> None:
+    assert turn_complete(text, (False, 0.05)) == (True, "short command")
+
+
+def test_short_complete_sentence_needs_less_from_smart_turn() -> None:
+    assert turn_complete("What time is it?", (False, 0.37))[0] is True
+    assert turn_complete("What time is it", (False, 0.37))[0] is False  # no end punctuation
+    assert turn_complete("Can you explain what a REST API is?", (False, 0.37))[0] is False  # not short
+
+
+def test_unsure_last_word_is_unfinished() -> None:
+    # measured: full sentences end on a sure "." (>= -0.02); cut audio on an unsure one
+    assert turn_complete("Run all the unit.", (True, 0.99), end_logprob=-0.7)[0] is False
+    assert turn_complete("Open my pro", (True, 0.99), end_logprob=-1.31)[0] is False
+    assert turn_complete("Open my project folder.", (True, 0.99), end_logprob=-0.01)[0] is True
+    assert turn_complete("Stop the t", (True, 0.99), end_logprob=-0.59)[0] is True  # a stop is a stop

@@ -13,8 +13,10 @@ list of phrases:
 - context: Nexa's last turn asked for a number, email, address, account, code or spelling.
 
 While in entity mode Smart Turn alone can't end the turn: a pause needs `entity_wait` (1.2 s),
-and a pause right after a digit group / letter / "at" / "dot" needs `entity_max` (2.5 s), unless
-the entity already looks complete (an 11-digit phone number, an email ending in "dot <word>").
+and a pause right after a digit group / letter / "at" / "dot" needs `entity_max` (1.8 s), unless
+the entity already looks complete: then the normal join window applies. Complete = an 11-digit
+phone number (12-13 with +92), a 13-digit CNIC, a 4-digit PIN, a 6-digit OTP, or an email whose domain
+ends on a known ending ("gmail dot com", "iak.ngo").
 The mode only lives for one turn: it's decided again at every soft end.
 """
 
@@ -38,6 +40,10 @@ ADDRESS_FIELDS = {"address", "postcode", "zip"}
 FIELD_GIVEN = re.compile(
     r"\b(" + "|".join(sorted(FIELD_WORDS, key=len, reverse=True)) + r")\b(\s+(number|no|code|id))?\s*(is|was|are|:)",
     re.IGNORECASE)
+# "at outlook.com", "at iak dot ngo": a domain with a known ending (also without "my email is")
+TLDS = ("com", "org", "net", "pk", "ngo", "edu", "gov", "io", "co", "uk", "info", "me", "ai", "dev", "biz")
+DOMAIN_END = re.compile(r"(@|\bat\b)\s*[\w-]+(\s*(\.|\bdot\b)\s*[\w-]+)*\s*(\.|\bdot\b)\s*(" + "|".join(TLDS) + r")\W*$",
+                        re.IGNORECASE)
 PLUS_DIGITS = re.compile(r"(\+|\bplus\b)\s*(\d|(" + "|".join(DIGIT_WORDS) + r")\b)", re.IGNORECASE)
 ASK_PATTERN = re.compile(
     r"\b(" + "|".join(sorted(FIELD_WORDS | {"spell", "digits", "numbers"}, key=len, reverse=True)) + r")\b[^.!?]*\?",
@@ -100,7 +106,7 @@ def analyse(text: str, context: str = "") -> EntityState:
     given = FIELD_GIVEN.search(text)
     given_field = given.group(1).lower() if given else ""
 
-    email_at = "@" in text or re.search(r"\bat\b.+\bdot\b", text, re.IGNORECASE) is not None
+    email_at = "@" in text or DOMAIN_END.search(text) is not None or re.search(r"\bat\b.+\bdot\b", text, re.IGNORECASE) is not None
     # "info. At IAC": a pause break right before "at" (dictation), not "look at this"
     ends_at_word = re.search(r"\w[.,]\s+at\s+[\w.]+\W*$", text, re.IGNORECASE) is not None
     email_open = (last in ("at", "dot") or given_field in EMAIL_FIELDS or "underscore" in low
@@ -109,14 +115,15 @@ def analyse(text: str, context: str = "") -> EntityState:
     if email_at or email_open:
         # finished = "<name> at|@ <domain> dot <tld>" ("nehal.ansari" alone is only the name part)
         domain = re.search(r"(@|\bat\b)\s*\S.*(\bdot\s+[a-z]{2,}|\.[a-z]{2,})\s*\W*$", text, re.IGNORECASE)
-        done = domain is not None and last not in ("at", "dot")
+        done = (domain is not None and last not in ("at", "dot")) or DOMAIN_END.search(text) is not None
         return EntityState("email", trailing and not done, done)
 
     plus = PLUS_DIGITS.search(text) is not None
     if runs and (max(runs) >= 5 or (fields and max(runs) >= 3) or plus):
         digits = runs[-1]
         international = re.search(r"(\+|\bplus\b)\s*(9\s*2|nine\s+two)", text, re.IGNORECASE) is not None
-        done = digits == 11 or (digits in (12, 13) and international)  # Pakistani mobile / +92
+        done = (digits == 11 or (digits in (12, 13) and international)  # Pakistani mobile / +92
+                or (digits == 13 and "cnic" in low) or (digits == 4 and "pin" in low) or (digits == 6 and "otp" in low))
         return EntityState("digits", trailing and not done, done)
 
     spelling = any(w.startswith("spell") for w in low)

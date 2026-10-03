@@ -56,12 +56,40 @@ def test_mme_truncated_names_still_match_the_windows_default() -> None:
     assert not same_device(dev(2, "Headphones (High", MME, outputs=2), "Headphones (High Definition Audio Device)")
 
 
-def test_bluetooth_hands_free_mic_pairs_with_its_hands_free_speaker() -> None:
-    mic = dev(3, "Headset (TWS Buds)", WASAPI, inputs=1, rate=16_000)
-    outputs = [dev(5, "Headphones (TWS Buds)", WASAPI, outputs=2), dev(6, "Headset (TWS Buds)", WASAPI, outputs=1)]
-    assert bluetooth_output_for(mic, outputs).index == 6
-    assert bluetooth_output_for(mic, outputs[:1]) is None  # Windows 11 unified endpoint: keep default
-    assert bluetooth_output_for(dev(7, "Microphone (USB)", WASAPI, inputs=1), outputs) is None
+def ep(name, direction, enumerator, physical):
+    from voice.windows_audio import Endpoint
+
+    return Endpoint(name, direction, enumerator, physical)
+
+
+BT, HF = ["BTHENUM", "BTHHFENUM"], ["BTHHFENUM"]
+
+
+def test_bluetooth_hands_free_mic_pairs_by_driver_and_physical_device_not_by_name() -> None:
+    # names in another language, and a second headset: only driver + physical device count
+    mic = dev(3, "Micro-casque (Ohrhörer X)", WASAPI, inputs=1, rate=16_000)
+    outputs = [dev(4, "Lautsprecher (Realtek)", WASAPI, outputs=2), dev(5, "Kopfhörer (Ohrhörer X)", WASAPI, outputs=2),
+               dev(6, "Freisprech (Ohrhörer X)", WASAPI, outputs=1), dev(7, "Kopfhörer (Andere)", WASAPI, outputs=2)]
+    known = [ep("Micro-casque (Ohrhörer X)", "input", "BTHHFENUM", "dev-x"), ep("Lautsprecher (Realtek)", "output", "HDAUDIO", "pc"),
+             ep("Kopfhörer (Ohrhörer X)", "output", "BTHENUM", "dev-x"), ep("Freisprech (Ohrhörer X)", "output", "BTHHFENUM", "dev-x"),
+             ep("Kopfhörer (Andere)", "output", "BTHENUM", "dev-y")]
+    assert bluetooth_output_for(mic, outputs, known, HF).index == 6  # its hands-free output first
+    assert bluetooth_output_for(mic, outputs[:2], known, HF).index == 5  # Windows 11 unified endpoint
+    usb = dev(8, "Microphone (USB)", WASAPI, inputs=1)
+    assert bluetooth_output_for(usb, outputs, known + [ep("Microphone (USB)", "input", "USB", "usb")], HF) is None
+    assert bluetooth_output_for(mic, outputs, [], HF) is None  # nothing known: keep the default
+
+
+def test_with_bluetooth_earbuds_a_non_bluetooth_mic_comes_first() -> None:
+    from voice.audio_devices import non_bluetooth_first, output_is_bluetooth
+
+    mics = [dev(1, "Headset (AirPods Pro)", WASAPI, inputs=1, rate=16_000), dev(2, "Microphone (Realtek)", WASAPI, inputs=1)]
+    known = [ep("Headset (AirPods Pro)", "input", "BTHHFENUM", "ap"), ep("Microphone (Realtek)", "input", "HDAUDIO", "pc"),
+             ep("Headphones (AirPods Pro)", "output", "BTHENUM", "ap")]
+    assert output_is_bluetooth("Headphones (AirPods Pro)", known, BT)
+    assert not output_is_bluetooth("Speakers (Realtek)", known, BT)
+    assert [d.index for d in non_bluetooth_first(mics, known, BT)] == [2, 1]
+    assert [d.index for d in non_bluetooth_first(mics, [], BT)] == [1, 2]  # nothing known: unchanged
 
 
 # ---- manager with fake streams ---------------------------------------------------------------
@@ -124,7 +152,7 @@ def manager(world: FakeWorld, **kwargs) -> tuple[AudioManager, FakeStream, FakeS
     mic, speaker = FakeStream(world), FakeStream(world)
     mgr = AudioManager(mic, speaker, log=logs.append, devices_fn=lambda: list(world.devices),
                        host_apis_fn=lambda: host_apis(), windows_default=lambda d: world.defaults.get(d),
-                       reinit=world.reinit, **kwargs)
+                       reinit=world.reinit, **{"endpoints_fn": list, **kwargs})
     return mgr, mic, speaker, logs
 
 

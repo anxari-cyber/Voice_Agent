@@ -57,6 +57,20 @@ from pipeline.gate import AudioGate, GateSwitch
 from pipeline.tts_worker import TTSWorker
 from pipeline.turn_filter import ignore_reason
 from pipeline.turn_text import turn_complete
+from pipeline.vocabulary import spelled_words
+from voice.stt import join_words
+
+
+def unsure_words(words: list, rule: tuple[float, int, float] | None) -> tuple[str, ...]:
+    """Plan A5: the words below the log-probability limit, if there are enough of them (count
+    and share of the turn, from settings), else ()."""
+    if not rule or not words:
+        return ()
+    limit, min_words, min_share = rule
+    unsure = tuple(w for w, low in words if low < limit)
+    if len(unsure) >= min_words and len(unsure) / len(words) >= min_share:
+        return unsure
+    return ()
 
 SAMPLE_RATE = 16_000
 
@@ -79,6 +93,8 @@ class _Pending:
     speculated: bool = False
     entity: EntityState = field(default_factory=EntityState)
     why: str = ""
+    words: list = field(default_factory=list)  # (word, log-probability) of the final transcript
+    unsure: tuple[str, ...] = ()
 
 
 class AudioFrontEnd:
@@ -88,7 +104,8 @@ class AudioFrontEnd:
                  pre_roll_ms: int = 500, join_window_ms: int = 700, latency: LatencyLog | None = None,
                  min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None,
                  utterance_log=None, turn_detector=None, max_wait_ms: int = 1600,
-                 entity_wait_ms: int = 1200, entity_max_ms: int = 1800, bargein: bool = False):
+                 entity_wait_ms: int = 1200, entity_max_ms: int = 1800, bargein: bool = False,
+                 vocabulary=None, unsure_rule: tuple[float, int, float] | None = None, listen_log=None):
         self.source = source
         self.vad = vad
         self.stt = stt
@@ -106,6 +123,9 @@ class AudioFrontEnd:
         self.entity_max = entity_max_ms / 1000  # entity mode, pause right after a digit group
         self.entity_context = ""  # Nexa's last answer (did it ask for a number / email / ...?)
         self.bargein = bargein  # keep listening while the agent answers (needs echo cancellation)
+        self.vocabulary = vocabulary  # pipeline.vocabulary.Vocabulary or None
+        self.unsure_rule = unsure_rule  # (word log-probability, min words, min share) for A5, or None
+        self.listen_log = listen_log  # listen test: every committed turn saved (audio + text)
         # While the agent answers, the VAD opens a segment faster (1 window instead of 2, and
         # threshold 0.4 between Nexa's words: ~35 ms sooner, measured 2026-10-03), so the speaker
         # pauses sooner. While Nexa's voice reaching the mic is loud the threshold stays 0.5:
@@ -252,7 +272,12 @@ class AudioFrontEnd:
                     ready = time.perf_counter()
                     info = self.stt.last_final
                     speech_s += max(0.0, happened - segment_start)
-                    pending = _Pending(text, happened, ready, speech_s)
+                    words = info.get("words") or []
+                    if self.vocabulary is not None and words:
+                        words = self.vocabulary.correct(words)
+                        text = join_words([w for w, _ in words])
+                    pending = _Pending(text, happened, ready, speech_s, words=words,
+                                       unsure=unsure_words(words, self.unsure_rule))
                     self._mark("speech_end", at=happened)
                     self._mark("stt_final", at=ready, mode=info.get("mode"))
                     self.emit(SpeechEnd(happened))
@@ -278,7 +303,8 @@ class AudioFrontEnd:
                     pending.speculated = speculate
                     self._mark("turn_soft_end", complete=pending.complete, why=why,
                                probability=None if probability is None else round(probability, 3))
-                    self.emit(SoftEnd(text, happened, ready, speculate, pending.complete, probability))
+                    self.emit(SoftEnd(text, happened, ready, speculate, pending.complete, probability,
+                                      unsure=pending.unsure))
 
             if self.stt.active and self.stt.partial_text != shown:
                 shown = self.stt.partial_text
@@ -298,8 +324,14 @@ class AudioFrontEnd:
                 if not self.bargein:
                     self.listening.clear()  # the orchestrator resumes listening after the answer
                 self._mark("turn_commit", at=now, why=pending.why)
+                if self.vocabulary is not None and pending.entity.kind == "spelling":
+                    for name in spelled_words(pending.text):  # a name you spelled: remember it
+                        self.vocabulary.add_told(name)
+                if self.listen_log is not None and self.listen_log.enabled:
+                    self.listen_log.save(self.stt.audio(), pending.text, words=pending.words,
+                                         unsure=list(pending.unsure), why=pending.why)
                 self.emit(TurnCommit(pending.text, pending.speech_end, pending.final_ready, now,
-                                     reason=pending.why))
+                                     reason=pending.why, unsure=pending.unsure))
                 pending, gap = None, []
 
 
@@ -380,6 +412,8 @@ class _Answer:
     future: object = None
     stream: object = None
     commit: TurnCommit | None = None
+    unsure: tuple[str, ...] = ()
+    prompt_text: str = ""  # what the model gets (text + unsure-word note); memory keeps `text`
     carry: bool = False  # interrupted before anything was heard: the next turn continues this one
 
 
@@ -395,7 +429,7 @@ class Orchestrator:
                  on_state: Callable[[str], None] | None = None, speculate: bool = True,
                  slow_token_ms: float = 200, bargein: bool = False, canceller=None,
                  backchannel_max_ms: int = 500, vad_end_ms: int = 200, warmup_pause_ms: int = 300,
-                 early_ms: int = 500) -> None:
+                 early_ms: int = 500, repeat_max_in_row: int = 1) -> None:
         self.frontend = frontend
         self.llm = llm
         self.builder = builder
@@ -439,6 +473,9 @@ class Orchestrator:
         self._carry = ""  # an interrupted turn nobody heard an answer to: the next one continues it
         self._loop = None
         self._inbox = None
+        self.listen_only = False  # listen test: show what was heard, never answer
+        self.repeat_max_in_row = repeat_max_in_row  # A5: unsure-word notes in a row, at most
+        self._unsure_in_row = 0
 
     # -- events from the player / TTS worker (their own threads) ---------------------------------
     def _record(self, name: str, at: float) -> None:
@@ -505,14 +542,23 @@ class Orchestrator:
                         await self._settle(self._current)  # interrupted: it ends within a block
                     if self._current is not None:
                         continue  # still deciding about a barge-in: no speculation over a live answer
+                    if self.listen_only:
+                        continue
                     if self.speculate and event.speculate and event.text.strip():
                         self._start_answer(self._merged(event.text), event.speech_end, event.final_ready,
-                                           speculative=True)
+                                           speculative=True, unsure=event.unsure)
                 elif isinstance(event, TurnReopen):
                     await self._cancel_answer()
                 elif isinstance(event, TurnCommit):
                     if not event.text.strip():  # noise, a cough: nothing to answer
                         await self._cancel_answer()
+                        self.frontend.resume_listening()
+                        continue
+                    if self.listen_only:  # listen test: show what was heard, don't answer
+                        self.ui.user_final(event.text)
+                        heard = getattr(self.ui, "heard", None)
+                        if heard is not None:
+                            heard(event.text, list(event.unsure))
                         self.frontend.resume_listening()
                         continue
                     if self._current is not None:  # the user talked over the answer: it ends now
@@ -524,10 +570,11 @@ class Orchestrator:
                     self.ui.user_final(text)
                     self._set_state("thinking")
                     answer = self._answer
-                    if answer is None or answer.text != text:
+                    if answer is None or answer.text != text or answer.unsure != event.unsure:
                         await self._cancel_answer()
                         answer = self._start_answer(text, event.speech_end, event.final_ready,
-                                                    speculative=False)
+                                                    speculative=False, unsure=event.unsure)
+                    self._unsure_in_row = self._unsure_in_row + 1 if answer.prompt_text != answer.text else 0
                     answer.commit = event
                     self._answer = None
                     self._current = answer
@@ -661,9 +708,13 @@ class Orchestrator:
         """Nexa's last ~30 heard words (to recognise its own voice in the transcript)."""
         return " ".join(self.worker.heard_text(self.player.played_samples).split()[-30:])
 
-    def _start_answer(self, text: str, speech_end: float, final_ready: float, speculative: bool) -> _Answer:
+    def _start_answer(self, text: str, speech_end: float, final_ready: float, speculative: bool,
+                      unsure: tuple[str, ...] = ()) -> _Answer:
         gate = AudioGate(self._out)
-        answer = _Answer(text, speech_end, final_ready, gate, speculative, time.perf_counter())
+        answer = _Answer(text, speech_end, final_ready, gate, speculative, time.perf_counter(), unsure=unsure)
+        # A5: tell the model which words were unsure (the system prompt says what to do with that)
+        if unsure and self._unsure_in_row < self.repeat_max_in_row:
+            answer.prompt_text = f"{text} [unsure words: {', '.join(unsure)}]"
         self._answer = answer
         self._interrupted = False  # (set here, not in the thread: an early barge-in must stick)
         self._barged = False
@@ -732,7 +783,7 @@ class Orchestrator:
         was discarded (the user continued) before commit."""
         self._events = {}
         gate = answer.gate
-        messages = self.builder.build(self.memory, answer.text)
+        messages = self.builder.build(self.memory, answer.prompt_text or answer.text)
         self.worker.new_turn()
         self._switch.gate = gate
         self.player.reset_counter()

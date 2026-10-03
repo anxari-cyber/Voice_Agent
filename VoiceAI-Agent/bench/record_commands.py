@@ -8,6 +8,8 @@ and stops 0.7 s after you finish (same VAD + join window as the agent). Parakeet
 shown straight away, so you can redo a take (type r + Enter) if something went wrong.
 
 Files: bench/data/commands/<label>/NN.wav + manifest.jsonl (reference text, mic, timings).
+The sentences come from data, not code: bench/data/record_prompts.txt (edit freely), plus the
+questions of the quality set with --questions (e.g. --questions iak: your Idara Al Khair ones).
 The folder is git-ignored: these are recordings of your voice.
 """
 
@@ -27,38 +29,6 @@ from config.settings import load_settings
 from voice.audio_io import MicStream
 from voice.vad import SAMPLE_RATE, SileroVAD
 
-COMMANDS = [
-    "Open my project folder.",
-    "Check the git status.",
-    "Run all the unit tests.",
-    "What does the login function do?",
-    "Fix the first bug you found.",
-    "Show me the last three commits.",
-    "Create a new branch called feature login.",
-    "How many files are in the source folder?",
-    "Read the README file and summarize it for me.",
-    "Why is the build failing on Windows?",
-    "Rename the variable user name to account name.",
-    "Install the requests package with pip.",
-    "Stop the task.",
-    "Yes, go ahead.",
-    "No, the other file.",
-    "What time is it?",
-    "Set a reminder for ten thirty tomorrow morning.",
-    "The version should be three point five, not three point four.",
-    "Delete the temporary files in the logs folder.",
-    "Can you explain what a REST API is in simple words?",
-    "Search the code for every place that calls the database.",
-    "Add a docstring to the transcribe function.",
-    "Commit the changes with the message update the tests.",
-    "Undo the last change you made to settings dot py.",
-    "How much memory is the Python process using right now?",
-    "Open example dot com in the browser.",
-    "Increase the timeout to fifteen seconds and try again.",
-    "Tell me which tests are still failing after the fix.",
-    "Write a short note for the team about what changed today.",
-    "Thank you, that's all for now.",
-]
 PRE_ROLL_MS = 500
 JOIN_WINDOW_MS = 700
 MAX_SECONDS = 15.0
@@ -114,12 +84,27 @@ def record_one(mic: MicStream, vad: SileroVAD) -> tuple[np.ndarray, int] | None:
                 return np.concatenate(chunks), length
 
 
+def load_prompts(path: Path, categories: list[str]) -> list[str]:
+    prompts = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+               if line.strip() and not line.lstrip().startswith("#")]
+    quality = Path("bench/data/quality/questions.jsonl")
+    if categories and quality.exists():
+        for line in quality.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line) if line.strip() else {}
+            if record.get("category") in categories:
+                prompts.append(record["question"])
+    return prompts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", required=True, help="e.g. wired or airpods (the folder name)")
     parser.add_argument("--start", type=int, default=1, help="command number to start at")
     parser.add_argument("--no-check", action="store_true", help="don't transcribe each take")
+    parser.add_argument("--prompts", default="bench/data/record_prompts.txt", help="sentences to read, one per line")
+    parser.add_argument("--questions", nargs="*", default=[], help="also read these quality-set categories (e.g. iak)")
     args = parser.parse_args()
+    COMMANDS = load_prompts(Path(args.prompts), args.questions)
     settings = load_settings()
     folder = Path("bench/data/commands") / args.label
     folder.mkdir(parents=True, exist_ok=True)
@@ -130,7 +115,8 @@ def main() -> None:
         from voice.stt import ParakeetSTT
 
         print("Loading Parakeet to show each transcript...")
-        stt = ParakeetSTT(Path(settings.models_dir) / "parakeet-tdt-0.6b-v2")
+        stt = ParakeetSTT(Path(settings.models_dir) / settings.stt_onnx_dir, model=settings.stt_onnx_model,
+                          quantization=settings.stt_quantization)
     mic = MicStream(device=settings.mic_device)
     vad = SileroVAD()
     mic.start()

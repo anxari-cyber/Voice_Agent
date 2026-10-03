@@ -37,6 +37,8 @@ function handle(m) {
     case "muted": muted = m.muted; return renderMuted();
     case "user_partial": return userPartial(m.text);
     case "user_final": return userFinal(m.text);
+    case "heard": return heard(m.text, m.unsure || []);
+    case "vocabulary": return applyVocabulary(m.terms || []);
     case "agent_start": return agentStart();
     case "agent_delta": return agentDelta(m.text);
     case "turn": return finishTurn(m);
@@ -55,6 +57,7 @@ function applySnapshot(s) {
   renderDevices(s.devices.mic, s.devices.speaker);
   muted = !!s.muted; renderMuted();
   if (s.settings && Object.keys(s.settings).length) applySettings(s.settings, s.settings.voices || []);
+  applyVocabulary(s.vocabulary || []);
   setPhase(s.phase, s.error);
   setState(s.state);
 }
@@ -152,6 +155,16 @@ function userFinal(text) {
   liveUser = bubble("user", text);
   liveUser.querySelector(".meta").textContent = timeNow();
 }
+function heard(text, unsure) {
+  // listen test: the user bubble shows what was heard; no answer follows
+  const meta = liveUser ? liveUser.querySelector(".meta") : null;
+  if (meta) meta.textContent = `${timeNow()} · heard` + (unsure.length ? ` · unsure: ${unsure.join(", ")}` : "");
+  liveUser = null;
+}
+function applyVocabulary(terms) {
+  const box = $("vocabulary");
+  if (document.activeElement !== box) box.value = terms.join("\n");
+}
 function agentStart() {
   liveAgent = bubble("agent", "", "live");
 }
@@ -220,6 +233,7 @@ function applySettings(s, voices) {
   $("silence").value = s.silence_ms;
   $("silence-value").textContent = `${(s.silence_ms / 1000).toFixed(2)} s`;
   $("save-utterances").checked = !!s.save_utterances;
+  $("listen-test").checked = !!s.listen_test;
   const forced = location.hash.includes("light") ? "light" : location.hash.includes("dark") ? "dark" : "";
   setTheme(forced || s.theme || "dark");
 }
@@ -251,6 +265,11 @@ $("close-settings").onclick = () => openSettings(false);
 $("scrim").onclick = () => openSettings(false);
 $("voice").onchange = (e) => saveSettings({ voice: e.target.value });
 $("save-utterances").onchange = (e) => saveSettings({ save_utterances: e.target.checked });
+$("listen-test").onchange = (e) => saveSettings({ listen_test: e.target.checked });
+$("save-vocabulary").onclick = () => {
+  send({ cmd: "vocabulary", terms: $("vocabulary").value.split("\n") });
+  toast("Words saved");
+};
 $("speed").oninput = (e) => { $("speed-value").textContent = `${Number(e.target.value).toFixed(2)}×`; };
 $("speed").onchange = (e) => saveSettings({ speed: Number(e.target.value) });
 $("silence").oninput = (e) => { $("silence-value").textContent = `${(e.target.value / 1000).toFixed(2)} s`; };

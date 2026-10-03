@@ -6,8 +6,9 @@ import asyncio
 from voice.audio_devices import AudioDeviceError, format_devices, list_devices
 
 
-def run(args: argparse.Namespace) -> None:
-    """Console mode: load everything once, warm it up, then talk until Ctrl+C."""
+def run(args: argparse.Namespace, listen: bool = False) -> None:
+    """Console mode: load everything once, warm it up, then talk until Ctrl+C. `listen`: the
+    listen test, Nexa only shows (and saves) what speech recognition heard, it never answers."""
     from app.engine import STEPS, EngineError, build_engine
 
     names = dict(STEPS)
@@ -30,6 +31,12 @@ def run(args: argparse.Namespace) -> None:
     except EngineError as error:
         raise SystemExit(str(error)) from None
     print()
+    if listen:
+        engine.orchestrator.listen_only = True
+        engine.frontend.listen_log.enabled = True
+        engine.orchestrator.ui.heard = lambda text, unsure: print(
+            f"  heard: {text}" + (f"   [unsure: {', '.join(unsure)}]" if unsure else ""), flush=True)
+        print(f"Listen test: Nexa won't answer. Audio + text go to {engine.frontend.listen_log.folder}")
     print(f"Ready in {engine.startup_s:.0f} s. Speak whenever you like.")
     print("Plugging in / unplugging a headset is fine: the agent switches automatically.")
     print("Press Ctrl+C to quit.")
@@ -52,6 +59,7 @@ def main() -> None:
     )
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("run", help="Start Nexa in the console and talk to it")
+    commands.add_parser("listen", help="Listen test: only show and save what speech recognition heard")
     commands.add_parser("app", help="Start the Nexa desktop app")
     args = parser.parse_args()
 
@@ -59,9 +67,9 @@ def main() -> None:
         from voice.windows_audio import default_device_names
 
         print(format_devices(list_devices(), default_device_names()))
-    elif args.command == "run":
+    elif args.command in ("run", "listen"):
         try:
-            run(args)
+            run(args, listen=args.command == "listen")
         except AudioDeviceError as error:
             raise SystemExit(f"\n{error}") from None
     elif args.command == "app":

@@ -48,7 +48,9 @@ def gcc_phat_lag(reference: np.ndarray, captured: np.ndarray, max_lag: int) -> t
 
 class EchoCanceller:
     def __init__(self, delay_hint_ms: float = 60.0, noise_suppression: bool = True,
-                 warmup_s: float = 2.0, max_delay_ms: int = 500, apm=None) -> None:
+                 warmup_s: float = 2.0, max_delay_ms: int = 500, apm=None,
+                 half_duplex_db: float = -75.0, half_duplex_after_s: float = 3.0,
+                 on_half_duplex=None) -> None:
         if apm is None:
             from livekit.rtc import AudioProcessingModule
 
@@ -71,6 +73,15 @@ class EchoCanceller:
         self.delay_ms = int(delay_hint_ms)
         self.measured = False
         self.far_active_s = 0.0
+        # Half-duplex check: some Bluetooth headsets mute their mic while they play audio. The raw
+        # mic level while Nexa plays vs while it is silent tells (settings: half_duplex_*).
+        self.half_duplex_db = half_duplex_db
+        self.half_duplex_frames = int(half_duplex_after_s * 100)
+        self.on_half_duplex = on_half_duplex
+        self.half_duplex = False
+        self._level_playing: deque[float] = deque(maxlen=max(self.half_duplex_frames, 1))
+        self._level_quiet: deque[float] = deque(maxlen=max(self.half_duplex_frames, 1))
+        self._far_now = False
         self.apm.set_stream_delay_ms(self.delay_ms)
 
     # -- sound card thread ------------------------------------------------------------------------
@@ -99,6 +110,9 @@ class EchoCanceller:
             self._ref_hist.clear()
             self._cap_hist.clear()
             self._estimates.clear()
+            self._level_playing.clear()
+            self._level_quiet.clear()
+            self.half_duplex = False
             self.measured = False
             self.far_active_s = 0.0
 
@@ -114,6 +128,7 @@ class EchoCanceller:
                 self._feed_reverse_frame()
                 out.append(self._process_frame(frame))
                 self._cap_hist.append(frame)
+                self._check_half_duplex(frame)
             self._since_estimate += len(out)
             if self._since_estimate >= 200:  # every ~2 s
                 self._since_estimate = 0
@@ -142,9 +157,24 @@ class EchoCanceller:
         while len(self._reverse) >= FRAME:
             frame, self._reverse = self._reverse[:FRAME], self._reverse[FRAME:]
             self._ref_hist.append(frame)
-            if np.sqrt(np.mean(frame ** 2)) > ACTIVE_RMS:
+            self._far_now = bool(np.sqrt(np.mean(frame ** 2)) > ACTIVE_RMS)
+            if self._far_now:
                 self.far_active_s += FRAME / SAMPLE_RATE
             self.apm.process_reverse_stream(AudioFrame(_to_pcm(frame), SAMPLE_RATE, 1, FRAME))
+
+    def _check_half_duplex(self, frame: np.ndarray) -> None:
+        if self.half_duplex or not self.half_duplex_frames:
+            return
+        level = 20 * float(np.log10(np.sqrt(np.mean(frame ** 2)) + 1e-9))
+        (self._level_playing if self._far_now else self._level_quiet).append(level)
+        playing, quiet = self._level_playing, self._level_quiet
+        if len(playing) < playing.maxlen or len(quiet) < quiet.maxlen // 2:
+            return
+        # muted while playing, alive otherwise (the quiet level is the room / your voice)
+        if np.median(playing) < self.half_duplex_db and np.median(quiet) > self.half_duplex_db:
+            self.half_duplex = True
+            if self.on_half_duplex is not None:
+                self.on_half_duplex()
 
     def _process_frame(self, frame: np.ndarray) -> np.ndarray:
         from livekit.rtc import AudioFrame

@@ -37,6 +37,11 @@ class PromptBuilder:
         text = Path(path).read_text(encoding="utf-8").strip()
         return cls(text, num_ctx, max_tokens, estimator)
 
+    def set_extra(self, text: str) -> None:
+        """Append a block to the system prompt (e.g. the vocabulary hint); "" removes it."""
+        base = self.system_message["content"].split("\n\n<extra>\n", 1)[0]
+        self.system_message = {"role": "system", "content": base + (f"\n\n<extra>\n{text}" if text else "")}
+
     @property
     def system_tokens(self) -> int:
         return self.estimator.tokens(self.system_message["content"])

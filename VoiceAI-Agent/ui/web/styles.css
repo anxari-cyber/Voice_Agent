@@ -178,3 +178,7 @@ input[type=range] { accent-color: var(--accent); }
   #speaker-chip { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; resize: vertical; }
+.text-btn { margin-top: 8px; height: 32px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; cursor: pointer; }
+.text-btn:hover { border-color: var(--accent); }

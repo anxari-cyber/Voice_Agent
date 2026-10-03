@@ -19,3 +19,5 @@ config/ui_settings.json
 # Barge-in bench audio (synthetic, rebuilt by: python -m bench.make_bargein_set)
 bench/data/bargein/clips/
 bench/data/bargein/set.json
+# Personal vocabulary (your names; the auto part is rebuilt from knowledge/ at startup)
+config/vocabulary.json

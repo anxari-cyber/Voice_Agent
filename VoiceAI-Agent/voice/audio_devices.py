@@ -126,17 +126,39 @@ def stream_settings(device: AudioDevice) -> sd.WasapiSettings | None:
     return None
 
 
-def bluetooth_output_for(mic: AudioDevice, outputs: list[AudioDevice]) -> AudioDevice | None:
-    """A Bluetooth hands-free mic ("Headset (X)") works best with the matching hands-free
-    speaker endpoint when Windows has one ("Headset (X)" as an output). Windows 11 often has a
-    single unified "Headphones (X)" endpoint instead, which switches profile by itself."""
-    name = mic.name.splitlines()[0].strip()
-    if not name.startswith("Headset ("):
+def endpoint_of(device: AudioDevice, endpoints: list, direction: Direction):
+    """The Windows endpoint (voice.windows_audio.Endpoint) a PortAudio entry belongs to, or None."""
+    return next((e for e in endpoints if e.direction == direction and same_device(device, e.name)), None)
+
+
+def bluetooth_output_for(mic: AudioDevice, outputs: list[AudioDevice], endpoints: list,
+                         handsfree: list[str]) -> AudioDevice | None:
+    """For a Bluetooth hands-free mic: the output of the same physical device, its hands-free
+    endpoint first (driver in `handsfree`), else its other endpoint (Windows 11 has one unified
+    "Headphones" endpoint that switches profile). Decided by the Windows driver and physical
+    device of each endpoint, not by names, so it works for any headset in any language."""
+    mic_endpoint = endpoint_of(mic, endpoints, "input")
+    if mic_endpoint is None or mic_endpoint.enumerator not in handsfree:
         return None
-    for device in outputs:
-        if device.name.splitlines()[0].strip() == name and device.supports("output"):
-            return device
+    same = [e for e in endpoints if e.direction == "output" and e.physical == mic_endpoint.physical]
+    same.sort(key=lambda e: e.enumerator not in handsfree)
+    for endpoint in same:
+        for device in outputs:
+            if device.supports("output") and same_device(device, endpoint.name):
+                return device
     return None
+
+
+def non_bluetooth_first(mics: list[AudioDevice], endpoints: list, bluetooth: list[str]) -> list[AudioDevice]:
+    """Mics that are not Bluetooth (known Windows endpoint, other driver) before the rest."""
+    def is_bluetooth(device: AudioDevice) -> bool:
+        endpoint = endpoint_of(device, endpoints, "input")
+        return endpoint is None or endpoint.enumerator in bluetooth  # unknown: keep its place last
+    return sorted(mics, key=is_bluetooth)
+
+
+def output_is_bluetooth(name: str | None, endpoints: list, bluetooth: list[str]) -> bool:
+    return any(e.direction == "output" and e.name == name and e.enumerator in bluetooth for e in endpoints)
 
 
 def format_devices(devices: list[AudioDevice], windows_defaults: dict[str, str | None] | None = None) -> str:

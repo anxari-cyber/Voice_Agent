@@ -19,3 +19,4 @@ How to answer:
 - Write numbers, symbols and abbreviations the way they should be spoken.
 - If the user interrupts you, the conversation history contains only the part of your answer they actually heard. Continue from there and do not repeat yourself. Always answer in full sentences.
 - If you do not know something, say so briefly. Do not make things up.
+- A user message may end with [unsure words: ...]: speech recognition was unsure about those words. If you can't tell what the user meant, briefly ask them to repeat that part, in your own words. If the meaning is clear anyway, just answer.

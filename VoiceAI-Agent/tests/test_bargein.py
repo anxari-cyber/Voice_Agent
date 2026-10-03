@@ -324,3 +324,23 @@ def test_barge_in_lets_a_protected_clause_finish_but_drops_the_rest() -> None:
     worker.wait_idle(2)
     assert len(sink.chunks) < 10
     worker.close()
+
+
+def test_half_duplex_headset_is_detected_from_the_levels() -> None:
+    from voice.aec import EchoCanceller
+
+    rng = np.random.default_rng(1)
+    called = []
+    aec = EchoCanceller(half_duplex_db=-75, half_duplex_after_s=1.0, on_half_duplex=lambda: called.append(1))
+    for k in range(300):  # 6 s: Nexa plays in the first half of every 2 s, the mic is muted then
+        playing = (k // 50) % 2 == 0
+        aec.feed_reverse(rng.standard_normal(480).astype(np.float32) * (0.1 if playing else 0.0), 24_000)
+        mic = rng.standard_normal(320).astype(np.float32) * (1e-6 if playing else 0.01)
+        aec.process(mic)
+    assert aec.half_duplex and called == [1]
+    full = EchoCanceller(half_duplex_db=-75, half_duplex_after_s=1.0)
+    for k in range(300):  # a normal mic: level doesn't collapse while Nexa plays
+        playing = (k // 50) % 2 == 0
+        full.feed_reverse(rng.standard_normal(480).astype(np.float32) * (0.1 if playing else 0.0), 24_000)
+        full.process(rng.standard_normal(320).astype(np.float32) * 0.01)
+    assert not full.half_duplex

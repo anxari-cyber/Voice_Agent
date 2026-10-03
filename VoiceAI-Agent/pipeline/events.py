@@ -48,6 +48,7 @@ class SoftEnd:
     speculate: bool
     complete: bool | None = None
     probability: float | None = None
+    unsure: tuple[str, ...] = ()  # words the recogniser was unsure about (A5), if enough of them
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class TurnCommit:
     final_ready: float
     at: float
     reason: str = ""  # why the turn ended when it did (smart turn / entity mode / max wait)
+    unsure: tuple[str, ...] = ()  # see SoftEnd
 
 
 @dataclass(frozen=True)

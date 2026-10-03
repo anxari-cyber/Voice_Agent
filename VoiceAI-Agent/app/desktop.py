@@ -25,7 +25,8 @@ from ui.server import UIServer
 
 APP_NAME = "Nexa"
 SETTINGS_FILE = PROJECT_DIR / "config" / "ui_settings.json"
-DEFAULTS = {"speed": 1.0, "silence_ms": 500, "voice": "", "theme": "dark", "save_utterances": False}
+DEFAULTS = {"speed": 1.0, "silence_ms": 500, "voice": "", "theme": "dark", "save_utterances": False,
+            "listen_test": False}
 LIMITS = {"speed": (0.7, 1.4), "silence_ms": (400, 1600)}
 
 
@@ -51,7 +52,7 @@ def clean_settings(values: dict, current: dict) -> dict:
             value = int(value) if key == "silence_ms" else round(value, 2)
         elif key == "theme":
             value = "light" if value == "light" else "dark"
-        elif key == "save_utterances":
+        elif key in ("save_utterances", "listen_test"):
             value = value is True or value == "true"
         else:
             value = str(value)
@@ -99,6 +100,7 @@ class NexaApp:
             return
         self._voices = sorted(p.stem for p in (Path(self.engine.settings.models_dir) / "kokoro-torch" / "voices").glob("*.pt"))
         self.apply_settings(self.settings, save=False)
+        self.publish_vocabulary()
         self.hub.publish({"type": "phase", "phase": "ready", "startup_s": round(self.engine.startup_s, 1)})
         watcher = asyncio.ensure_future(self._watch())
         try:
@@ -148,6 +150,12 @@ class NexaApp:
             self.hub.publish({"type": "cleared"})
         elif cmd == "settings":
             self.apply_settings(clean_settings(message.get("settings", {}), self.settings))
+        elif cmd == "vocabulary":
+            lines = [str(line) for line in message.get("terms", []) if isinstance(line, str)]
+            vocabulary = getattr(orchestrator, "vocabulary", None)
+            if vocabulary is not None:
+                vocabulary.set_terms(lines)
+                self.publish_vocabulary()
 
     def apply_settings(self, settings: dict, save: bool = True) -> None:
         engine = self.engine
@@ -156,6 +164,10 @@ class NexaApp:
         log = engine.frontend.utterance_log
         if log is not None:
             log.enabled = bool(settings["save_utterances"]) or engine.settings.save_utterances
+        listen = bool(settings["listen_test"])  # listen test: only show / save what was heard
+        engine.orchestrator.listen_only = listen
+        if getattr(engine.frontend, "listen_log", None) is not None:
+            engine.frontend.listen_log.enabled = listen
         voice = settings["voice"] or engine.tts.config.voice
         if voice in self._voices and voice != getattr(engine.tts, "_loaded_voice", engine.tts.config.voice):
             path = Path(engine.settings.models_dir) / "kokoro-torch" / "voices" / f"{voice}.pt"
@@ -170,6 +182,15 @@ class NexaApp:
                 SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
             except OSError:
                 pass
+
+    def publish_vocabulary(self) -> None:
+        """The effective term list for the Settings window; the model's hint follows it."""
+        engine = self.engine
+        vocabulary = getattr(engine.orchestrator, "vocabulary", None)
+        if vocabulary is None:
+            return
+        engine.orchestrator.builder.set_extra(vocabulary.prompt_hint(engine.settings.vocabulary_in_prompt))
+        self.hub.publish({"type": "vocabulary", "terms": vocabulary.terms, "file": str(vocabulary.path)})
 
     # -- shutdown ----------------------------------------------------------------------------------
     def shutdown(self) -> None:

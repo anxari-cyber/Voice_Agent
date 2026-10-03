@@ -11,6 +11,7 @@ import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 STEPS = (
     ("devices", "Audio devices"),
@@ -84,6 +85,8 @@ def build_engine(
     mic = MicStream()
     player = Player(sample_rate=24_000)
     audio = AudioManager(mic, player, mic_override=settings.mic_device,
+                         bluetooth=settings.bluetooth_enumerators, handsfree=settings.bluetooth_handsfree_enumerators,
+                         prefer_non_bluetooth_mic=settings.prefer_non_bluetooth_mic,
                          speaker_override=settings.speaker_device, log=log)
     audio.start(monitor=False)
     progress("devices", "done", mic.device.label if mic.is_open else "waiting for a microphone")
@@ -93,8 +96,13 @@ def build_engine(
             from voice.aec import EchoCancelledSource, EchoCanceller
 
             hint = player.output_latency_ms + (mic._stream.latency * 1000 if mic._stream is not None else 0.0)
-            canceller = EchoCanceller(delay_hint_ms=hint or 60.0, noise_suppression=settings.aec_noise_suppression,
-                                      warmup_s=settings.aec_warmup_s)
+            canceller = EchoCanceller(
+                delay_hint_ms=hint or 60.0, noise_suppression=settings.aec_noise_suppression,
+                warmup_s=settings.aec_warmup_s, half_duplex_db=settings.half_duplex_db,
+                half_duplex_after_s=settings.half_duplex_after_s,
+                on_half_duplex=lambda: log("[audio] This microphone goes silent while Nexa speaks (the headset "
+                                           "mutes it during playback), so you can't interrupt by voice. Use the "
+                                           "Stop button, or a non-Bluetooth microphone."))
             player.on_played = canceller.feed_reverse
             source = EchoCancelledSource(audio, canceller)
         except Exception as error:  # noqa: BLE001 - no AEC means no barge-in, not no agent
@@ -102,6 +110,10 @@ def build_engine(
     bargein = settings.bargein and canceller is not None
 
     builder = PromptBuilder.from_file(settings.system_prompt_file, settings.llm_num_ctx, settings.llm_max_tokens)
+    from pipeline.vocabulary import from_settings as vocabulary_from_settings
+
+    vocabulary = vocabulary_from_settings(settings)  # rebuilt when a knowledge page / document changed
+    builder.set_extra(vocabulary.prompt_hint(settings.vocabulary_in_prompt))
     llm = OllamaLLM(settings.llm_url, settings.llm_model, settings.llm_num_ctx, settings.llm_max_tokens)
     llm_error: list[str] = []
 
@@ -136,6 +148,7 @@ def build_engine(
     from metrics.utterance_log import UtteranceLog
 
     utterances = UtteranceLog(settings.latency_log.parent / "utterances", enabled=settings.save_utterances)
+    listen_log = UtteranceLog(Path(settings.listen_dir) / time.strftime("%Y%m%d-%H%M%S"), keep=10**9, enabled=False)
     turn_detector = None
     if settings.smart_turn:
         from voice.turn_detector import SmartTurn
@@ -148,7 +161,9 @@ def build_engine(
                              utterance_log=utterances, turn_detector=turn_detector,
                              max_wait_ms=settings.smart_turn_max_wait_ms,
                              entity_wait_ms=settings.entity_wait_ms, entity_max_ms=settings.entity_max_ms,
-                             bargein=bargein)
+                             bargein=bargein, vocabulary=vocabulary, listen_log=listen_log,
+                             unsure_rule=(settings.repeat_word_logprob, settings.repeat_min_words,
+                                          settings.repeat_min_fraction))
 
     def on_mic_change() -> None:
         frontend.reset_audio()
@@ -159,7 +174,9 @@ def build_engine(
     orchestrator = Orchestrator(frontend, llm, builder, Memory(), tts, player, latency=latency,
                                 warmer=warmer, chunker_factory=ClauseChunker, ui=ui,
                                 speculate=settings.speculate, bargein=bargein, canceller=canceller,
-                                backchannel_max_ms=settings.backchannel_max_ms, vad_end_ms=settings.vad_end_ms)
+                                backchannel_max_ms=settings.backchannel_max_ms, vad_end_ms=settings.vad_end_ms,
+                                repeat_max_in_row=settings.repeat_max_in_row)
+    orchestrator.vocabulary, orchestrator.builder_hint = vocabulary, settings.vocabulary_in_prompt
     audio.start_monitor()
     return Engine(settings, orchestrator, frontend, audio, mic, player, tts, latency,
                   time.perf_counter() - started)

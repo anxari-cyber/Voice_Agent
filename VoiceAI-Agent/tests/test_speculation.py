@@ -131,8 +131,10 @@ class SlowStream:
 class CountingLLM:
     def __init__(self) -> None:
         self.streams: list[SlowStream] = []
+        self.prompts: list[str] = []
 
     def stream(self, messages, tools=None):
+        self.prompts.append(messages[-1]["content"])  # what the model was asked
         self.streams.append(SlowStream())
         return self.streams[-1]
 

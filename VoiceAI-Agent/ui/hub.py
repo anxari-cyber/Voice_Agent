@@ -36,6 +36,7 @@ class Hub:
             "devices": {"mic": "", "speaker": ""},
             "history": [],
             "settings": {},
+            "vocabulary": [],
             "muted": False,
             "error": "",
         }
@@ -71,6 +72,8 @@ class Hub:
                 snap["settings"] = {**message["settings"], "voices": message.get("voices", [])}
             elif kind == "muted":
                 snap["muted"] = message["muted"]
+            elif kind == "vocabulary":
+                snap["vocabulary"] = list(message.get("terms", []))
 
     def snapshot_message(self) -> str:
         with self._lock:
@@ -122,6 +125,10 @@ class EventUI:
 
     def user_final(self, text: str) -> None:
         self.hub.publish({"type": "user_final", "text": text})
+
+    def heard(self, text: str, unsure: list[str]) -> None:
+        """Listen test: what speech recognition heard (no answer follows)."""
+        self.hub.publish({"type": "heard", "text": text, "unsure": unsure})
 
     def agent_start(self) -> None:
         self._agent = []

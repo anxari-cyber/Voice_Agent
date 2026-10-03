@@ -118,7 +118,9 @@ def test_snapshot_remembers_state_history_and_settings() -> None:
 
 def test_settings_are_clamped_and_unknown_keys_dropped() -> None:
     result = clean_settings({"speed": 9, "silence_ms": 10, "theme": "neon", "evil": 1, "voice": "af_bella"}, DEFAULTS)
-    assert result == {"speed": 1.4, "silence_ms": 400, "theme": "dark", "voice": "af_bella", "save_utterances": False}
+    assert result == {"speed": 1.4, "silence_ms": 400, "theme": "dark", "voice": "af_bella", "save_utterances": False,
+                      "listen_test": False}
+    assert clean_settings({"listen_test": True}, DEFAULTS)["listen_test"] is True
     assert clean_settings({"save_utterances": True}, DEFAULTS)["save_utterances"] is True
     assert clean_settings({"save_utterances": "yes please"}, DEFAULTS)["save_utterances"] is False
     assert clean_settings({"speed": "fast"}, DEFAULTS)["speed"] == DEFAULTS["speed"]

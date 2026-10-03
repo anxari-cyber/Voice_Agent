@@ -9,9 +9,12 @@
   changed. If a device disappeared, went to sleep or a new default appeared, it closes the
   streams, re-initialises PortAudio (so new devices show up), picks again and reopens. With no
   mic at all it says "Microphone disconnected, waiting..." and keeps checking.
-- Bluetooth: 8/16 kHz hands-free mics are resampled (MicStream). A hands-free mic is paired
-  with the matching hands-free speaker endpoint when Windows has one, and a speaker stream that
-  stalls during the Headphones <-> Headset profile switch is reopened by the health check.
+- Bluetooth (recognised by the endpoint's Windows driver, any headset, any language):
+  8/16 kHz hands-free mics are resampled (MicStream). A hands-free mic is paired with an output
+  of the same physical device (its hands-free endpoint first). With Bluetooth earbuds as the
+  speaker, a working non-Bluetooth mic is preferred (`prefer_non_bluetooth_mic`): the earbuds
+  stay in stereo mode and you can talk over Nexa. A speaker stream that stalls during a profile
+  switch is reopened by the health check.
 
 The audio front-end reads blocks through `read()` exactly as from a MicStream, so a device switch
 is invisible to the rest of the pipeline (it only gets `on_mic_change` to reset VAD/STT state).
@@ -32,8 +35,10 @@ from voice.audio_devices import (
     bluetooth_output_for,
     candidates,
     list_devices,
+    non_bluetooth_first,
+    output_is_bluetooth,
 )
-from voice.windows_audio import default_device_name
+from voice.windows_audio import default_device_name, endpoints
 
 
 def reinit_portaudio() -> None:
@@ -49,7 +54,10 @@ class AudioManager:
                  host_apis_fn: Callable[[], list[dict]] = sd.query_hostapis,
                  windows_default: Callable[[str], str | None] = default_device_name,
                  reinit: Callable[[], None] = reinit_portaudio,
-                 on_mic_change: Callable[[], None] | None = None) -> None:
+                 on_mic_change: Callable[[], None] | None = None,
+                 endpoints_fn: Callable[[], list] = endpoints,
+                 bluetooth: list[str] | None = None, handsfree: list[str] | None = None,
+                 prefer_non_bluetooth_mic: bool = False) -> None:
         self.mic = mic
         self.player = player
         self.overrides = {"input": (mic_override or "").strip() or None,
@@ -61,6 +69,10 @@ class AudioManager:
         self.windows_default = windows_default
         self.reinit = reinit
         self.on_mic_change = on_mic_change or (lambda: None)
+        self.endpoints_fn = endpoints_fn
+        self.bluetooth = list(bluetooth or [])  # Windows drivers of Bluetooth endpoints (settings)
+        self.handsfree = list(handsfree or [])  # ... of hands-free (call) endpoints
+        self.prefer_non_bluetooth_mic = prefer_non_bluetooth_mic
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -138,9 +150,15 @@ class AudioManager:
             devices = self.devices_fn()
             host_apis = self.host_apis_fn()
 
-            mic = self._select("input", self.mic, devices, host_apis, defaults["input"])
+            known = self.endpoints_fn()
+            mic_options = candidates("input", self.overrides["input"], defaults["input"], devices, host_apis)
+            if (self.prefer_non_bluetooth_mic and not self.overrides["input"]
+                    and output_is_bluetooth(defaults["output"], known, self.bluetooth)):
+                mic_options = non_bluetooth_first(mic_options, known, self.bluetooth)
+            mic = self._select("input", self.mic, devices, host_apis, defaults["input"], mic_options)
             speaker_options = candidates("output", self.overrides["output"], defaults["output"], devices, host_apis)
-            paired = bluetooth_output_for(mic, speaker_options) if mic and not self.overrides["output"] else None
+            paired = (bluetooth_output_for(mic, speaker_options, known, self.handsfree)
+                      if mic and not self.overrides["output"] else None)
             if paired:  # hands-free mic: use its hands-free speaker endpoint first
                 speaker_options = [paired, *[d for d in speaker_options if d.index != paired.index]]
             speaker = self._select("output", self.player, devices, host_apis, defaults["output"], speaker_options)

@@ -18,6 +18,16 @@ class Settings(BaseSettings):
     # Audio devices: name substring or index; empty means the system default device.
     mic_device: str | None = None
     speaker_device: str | None = None
+    # Bluetooth, recognised by the Windows driver that created the endpoint (not by its name)
+    bluetooth_enumerators: list[str] = ["BTHENUM", "BTHHFENUM", "BTHLEDEVICE", "BTHLE"]
+    bluetooth_handsfree_enumerators: list[str] = ["BTHHFENUM"]  # hands-free (call) mics/speakers
+    # With Bluetooth earbuds as speaker, use a non-Bluetooth mic if one works: the earbuds stay
+    # in high-quality stereo mode, there is no echo, and you can interrupt (full duplex).
+    prefer_non_bluetooth_mic: bool = True
+    # "The headset mutes its mic while Nexa speaks" (measured: AirPods, 2026-10-03, ~-90 dBFS):
+    # raw mic below this level during playback, after this much of Nexa's voice
+    half_duplex_db: float = -75.0
+    half_duplex_after_s: float = 3.0
 
     # LLM (Voice Brain), served locally by Ollama.
     llm_url: str = "http://127.0.0.1:11434"
@@ -27,8 +37,13 @@ class Settings(BaseSettings):
     system_prompt_file: Path = Path("config/system_prompt.md")
     llm_unload_other_models: bool = True  # free VRAM/memory held by other Ollama models at startup
 
-    # Speech-to-text.
-    stt_engine: str = "parakeet"  # parakeet | whisper
+    # Speech-to-text. Pick the model by measuring on your voice: python -m bench.stt_bakeoff
+    stt_engine: str = "parakeet"  # parakeet (any onnx-asr model) | whisper (faster-whisper)
+    stt_onnx_model: str = "nemo-parakeet-tdt-0.6b-v2"  # onnx-asr model name
+    stt_onnx_dir: str = "parakeet-tdt-0.6b-v2"  # folder under models_dir (downloaded if missing)
+    stt_quantization: str = "int8"  # "" = full precision
+    stt_candidates_file: Path = Path("config/stt_candidates.json")  # models the bake-off compares
+    stt_max_decode_ms: float = 300.0  # bake-off: a model is only chosen if its p95 decode is faster
     stt_model: str = "small.en"  # used by the whisper engine
     stt_device: str = "auto"
     stt_compute_type: str = "auto"
@@ -64,15 +79,50 @@ class Settings(BaseSettings):
     entity_max_ms: int = 1800  # ... when the pause comes right after a digit group or letter
     speculate: bool = True  # prepare the answer during the wait, play it only on commit
 
+    # Custom vocabulary (names, places, terms): a file you can edit (also in Settings). Built
+    # from the knowledge pages, your documents folder and names you spell to Nexa.
+    vocabulary_file: Path = Path("config/vocabulary.json")
+    vocabulary_sources: list[Path] = [Path("knowledge")]
+    documents_dir: Path | None = None  # your own documents (.md / .txt), optional
+    vocabulary_min_count: int = 2  # a capitalised phrase must appear this often in the sources
+    vocabulary_max_terms: int = 300
+    vocabulary_match: float = 0.8  # similarity needed to correct an unsure word to a known term
+    vocabulary_unsure_logprob: float = -0.5  # only words the recogniser was this unsure about
+    vocabulary_in_prompt: int = 40  # terms listed for the language model (0 = none)
+
+    # "Please repeat" (plan A5): when several words of a turn are unsure, the language model is
+    # told which ones and asks you to repeat (in its own words). Calibrate: bench.stt_bakeoff.
+    repeat_word_logprob: float = -1.0  # a word below this log-probability is unsure
+    repeat_min_words: int = 2  # this many unsure words ...
+    repeat_min_fraction: float = 0.3  # ... and at least this share of the turn
+    repeat_max_in_row: int = 1  # never ask more often than this in a row
+
+    # Listen test: only show (and save) what speech recognition heard, no answers.
+    listen_dir: Path = Path("logs/listen")
+
     latency_log: Path = Path("logs/latency.jsonl")
 
     model_config = SettingsConfigDict(env_file=PROJECT_DIR / ".env", env_prefix="VOICEAI_", extra="ignore")
 
-    @field_validator("models_dir", "system_prompt_file", "latency_log")
+    @field_validator("models_dir", "system_prompt_file", "latency_log", "vocabulary_file", "listen_dir",
+                     "stt_candidates_file")
     @classmethod
     def _relative_to_project(cls, value: Path) -> Path:
         value = Path(value)
         return value if value.is_absolute() else PROJECT_DIR / value
+
+    @field_validator("documents_dir", mode="before")
+    @classmethod
+    def _optional_folder(cls, value):
+        if value is None or not str(value).strip():
+            return None  # empty = no documents folder (not "the current folder")
+        value = Path(str(value).strip())
+        return value if value.is_absolute() else PROJECT_DIR / value
+
+    @field_validator("vocabulary_sources")
+    @classmethod
+    def _sources_relative(cls, value: list[Path]) -> list[Path]:
+        return [Path(v) if Path(v).is_absolute() else PROJECT_DIR / v for v in value]
 
 
 def load_settings() -> Settings:

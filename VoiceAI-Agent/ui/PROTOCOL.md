@@ -20,6 +20,8 @@ server only listens on 127.0.0.1. Every message is one JSON object.
 | `ignored` | `text`, `reason` | A turn that was noise / only filler sounds |
 | `notice` | `text`, `level` | Device changes and other information |
 | `muted` / `cleared` / `settings` | `muted` / – / `settings`, `voices`, `limits` | Results of commands |
+| `heard` | `text`, `unsure` (words) | Listen test: what speech recognition heard (no answer follows) |
+| `vocabulary` | `terms`, `file` | The custom vocabulary (Settings → Words Nexa should know) |
 
 ## Window → engine
 
@@ -28,4 +30,5 @@ server only listens on 127.0.0.1. Every message is one JSON object.
 | `interrupt` | – | Stop the current answer (LLM, TTS and playback) |
 | `mute` | `muted` (bool) | Ignore the microphone, or listen again |
 | `new_chat` | – | Forget the conversation |
-| `settings` | `settings{voice, speed, silence_ms, theme}` | Apply and save settings (values are clamped) |
+| `settings` | `settings{voice, speed, silence_ms, theme, save_utterances, listen_test}` | Apply and save settings (values are clamped) |
+| `vocabulary` | `terms` (one per line) | Save the custom vocabulary (new lines = your terms; deleted ones stay removed) |

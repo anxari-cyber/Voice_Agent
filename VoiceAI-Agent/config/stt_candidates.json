@@ -1,0 +1,9 @@
+{
+ "_note": "Speech recognisers the bake-off compares on your recordings (python -m bench.stt_bakeoff). Any onnx-asr model name works; set enabled=false to skip one. Missing models are downloaded into models/<dir> the first time.",
+ "candidates": [
+  {"name": "parakeet-v2-int8", "model": "nemo-parakeet-tdt-0.6b-v2", "dir": "parakeet-tdt-0.6b-v2", "quantization": "int8", "enabled": true},
+  {"name": "parakeet-v2-fp32", "model": "nemo-parakeet-tdt-0.6b-v2", "dir": "parakeet-tdt-0.6b-v2-fp32", "quantization": "", "enabled": true},
+  {"name": "parakeet-v3-int8", "model": "nemo-parakeet-tdt-0.6b-v3", "dir": "parakeet-tdt-0.6b-v3", "quantization": "int8", "enabled": true},
+  {"name": "canary-1b-v2-int8", "model": "nemo-canary-1b-v2", "dir": "canary-1b-v2", "quantization": "int8", "enabled": false}
+ ]
+}

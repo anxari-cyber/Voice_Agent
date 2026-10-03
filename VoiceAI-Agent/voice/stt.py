@@ -96,8 +96,10 @@ class ParakeetSTT:
         quantization: str | None = "int8",
         providers: list[str] | None = None,
         threads: int = 0,
+        model: str = "nemo-parakeet-tdt-0.6b-v2",
     ) -> None:
-        """`threads`: CPU threads for this instance (0 = onnxruntime default, all cores)."""
+        """Any onnx-asr model (`model`, settings.stt_onnx_model), downloaded into `model_dir` if
+        it isn't there. `threads`: CPU threads for this instance (0 = onnxruntime default)."""
         import onnx_asr
         import onnxruntime as ort
 
@@ -114,9 +116,9 @@ class ParakeetSTT:
             options.enable_mem_pattern = False  # required by DirectML
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.model = onnx_asr.load_model(
-            "nemo-parakeet-tdt-0.6b-v2",
+            model,
             model_dir,
-            quantization=quantization,
+            quantization=quantization or None,
             providers=providers,
             sess_options=options,
         )
@@ -227,9 +229,10 @@ def streaming_from_settings(settings) -> StreamingSTT:
     threads the worst-case final took 224 ms; with 3 partial threads, 73 ms.
     """
     if settings.stt_engine == "parakeet":
-        model_dir = Path(settings.models_dir) / "parakeet-tdt-0.6b-v2"
-        partial = ParakeetSTT(model_dir, threads=settings.stt_partial_threads)
-        final = ParakeetSTT(model_dir)
+        model_dir = Path(settings.models_dir) / settings.stt_onnx_dir
+        options = {"model": settings.stt_onnx_model, "quantization": settings.stt_quantization}
+        partial = ParakeetSTT(model_dir, threads=settings.stt_partial_threads, **options)
+        final = ParakeetSTT(model_dir, **options)
     else:
         partial = create_engine(settings.stt_engine)
         final = create_engine(settings.stt_engine)
@@ -283,6 +286,7 @@ class StreamingSTT:
         self._generation = getattr(self, "_generation", 0) + 1
         self._window_start = 0  # samples; decodes cover audio[window_start:]
         self._prefix: list[str] = []  # confirmed words before the window (text only)
+        self._prefix_low: list[float] = []  # ... and their confidence
         self._confirmed_in_window = 0  # confirmed words at the start of the current window
         self._anchor: list[Word] = []  # confirmed words (with times) the window starts with
         self._previous: list[Word] = []  # last hypothesis (utterance times), window words only
@@ -344,6 +348,7 @@ class StreamingSTT:
             window_start = self._window_start
             audio = None if reusable else self._audio(window_start)
             prefix = list(self._prefix)
+            prefix_low = list(self._prefix_low)
             previous = list(self._previous)
         if not reusable:
             if self.timed:
@@ -352,7 +357,7 @@ class StreamingSTT:
                 if window_start > 0 and _regressed(decoded, previous):
                     # Parakeet sometimes returns nothing for a trimmed clip: decode it all again
                     decoded = self.final_engine.transcribe_words(self.audio())
-                    prefix, mode = [], "full-retry"
+                    prefix, prefix_low, mode = [], [], "full-retry"
             else:
                 decoded = [Word(self.final_engine.transcribe(audio), 0.0)]
                 mode = "full"
@@ -361,7 +366,10 @@ class StreamingSTT:
         self.last_final = {"mode": mode, "decoded_s": 0.0 if reusable else len(audio) / SAMPLE_RATE,
                            "ms": (time.perf_counter() - started) * 1000,
                            "utterance_s": self._samples / SAMPLE_RATE,
-                           "end_logprob": end_confidence(decoded) if self.timed else None}
+                           "end_logprob": end_confidence(decoded) if self.timed else None,
+                           # per word (text, lowest token log-probability): A5 + vocabulary
+                           "words": list(zip(prefix, prefix_low)) + [(w.text, w.low) for w in decoded]
+                           if self.timed else []}
         return text
 
     def cancel(self) -> None:
@@ -441,6 +449,7 @@ class StreamingSTT:
         if cut * SAMPLE_RATE <= self._window_start:
             return  # would not move the window forward
         self._prefix.extend(w.text for w in self._previous[: confirmed - keep])
+        self._prefix_low.extend(w.low for w in self._previous[: confirmed - keep])
         self._window_start = int(cut * SAMPLE_RATE)
         self._previous = self._previous[confirmed - keep :]
         self._confirmed_in_window = keep

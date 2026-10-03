@@ -1,0 +1,31 @@
+# One sentence per line to read aloud (bench.record_commands). Lines starting with # are skipped.
+Open my project folder.
+Check the git status.
+Run all the unit tests.
+What does the login function do?
+Fix the first bug you found.
+Show me the last three commits.
+Create a new branch called feature login.
+How many files are in the source folder?
+Read the README file and summarize it for me.
+Why is the build failing on Windows?
+Rename the variable user name to account name.
+Install the requests package with pip.
+Stop the task.
+Yes, go ahead.
+No, the other file.
+What time is it?
+Set a reminder for ten thirty tomorrow morning.
+The version should be three point five, not three point four.
+Delete the temporary files in the logs folder.
+Can you explain what a REST API is in simple words?
+Search the code for every place that calls the database.
+Add a docstring to the transcribe function.
+Commit the changes with the message update the tests.
+Undo the last change you made to settings dot py.
+How much memory is the Python process using right now?
+Open example dot com in the browser.
+Increase the timeout to fifteen seconds and try again.
+Tell me which tests are still failing after the fix.
+Write a short note for the team about what changed today.
+Thank you, that's all for now.

@@ -121,6 +121,16 @@
       <p class="hint">For accuracy checks: saves what you said (audio + text) on this PC only, in logs/utterances.</p>
     </div>
     <div class="field">
+      <label class="toggle"><span>Listen test</span><input id="listen-test" type="checkbox"></label>
+      <p class="hint">Nexa doesn't answer: it only shows what speech recognition heard (unsure words marked) and saves audio + text in logs/listen.</p>
+    </div>
+    <div class="field">
+      <label for="vocabulary">Words Nexa should know</label>
+      <textarea id="vocabulary" rows="6" spellcheck="false" placeholder="One name or term per line"></textarea>
+      <p class="hint">Names, places and terms, one per line. Filled from the knowledge pages, your documents and names you spell to Nexa; edit freely.</p>
+      <button id="save-vocabulary" class="text-btn">Save words</button>
+    </div>
+    <div class="field">
       <label>Theme</label>
       <div class="segmented" role="radiogroup">
         <button data-theme-choice="dark">Dark</button>

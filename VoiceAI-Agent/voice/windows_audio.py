@@ -10,6 +10,7 @@ device, COM error); the agent then falls back to PortAudio's own defaults.
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 
 _initialised = threading.local()
 
@@ -44,3 +45,44 @@ def default_device_name(direction: str) -> str | None:
 
 def default_device_names() -> dict[str, str | None]:
     return {"input": default_device_name("input"), "output": default_device_name("output")}
+
+
+# Windows property keys (API identifiers, as pycaw names them): the driver that created the
+# endpoint ("BTHHFENUM", "BTHENUM", "HDAUDIO", "USB"), the physical device's name (shared by the
+# mic and speaker endpoints of one headset), and the container id (one id per physical device).
+PKEY_ENUMERATOR = "{A45C254E-DF1C-4EFD-8020-67D146A850E0} 24"
+PKEY_PHYSICAL_NAME = "{026E516E-B814-414B-83CD-856D6FEF4822} 2"
+PKEY_CONTAINER = "{8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C} 2"
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    name: str  # friendly name, as PortAudio's WASAPI entries are named
+    direction: str  # "input" | "output"
+    enumerator: str  # driver that created it
+    physical: str  # container id, else the physical device's name: same for a headset's mic + speaker
+
+
+def endpoints() -> list[Endpoint]:
+    """Active Windows audio endpoints with their driver and physical device. [] if unknown."""
+    if not _com_ready():
+        return []
+    try:
+        import warnings
+
+        from pycaw.utils import AudioUtilities
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # pycaw warns for every property it can't read
+            found = []
+            for device in AudioUtilities.GetAllDevices():
+                if not str(device.state).endswith("Active") or not device.FriendlyName:
+                    continue
+                props = device.properties
+                direction = "input" if device.id.startswith("{0.0.1.") else "output"
+                physical = props.get(PKEY_CONTAINER) or props.get(PKEY_PHYSICAL_NAME) or device.FriendlyName
+                found.append(Endpoint(device.FriendlyName, direction, str(props.get(PKEY_ENUMERATOR) or ""),
+                                      str(physical)))
+            return found
+    except Exception:  # noqa: BLE001 - COM error: behave as if nothing is known
+        return []

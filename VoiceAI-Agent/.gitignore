@@ -16,3 +16,6 @@ models/*
 bench/data/commands/
 # Personal UI settings (voice, speed, theme)
 config/ui_settings.json
+# Barge-in bench audio (synthetic, rebuilt by: python -m bench.make_bargein_set)
+bench/data/bargein/clips/
+bench/data/bargein/set.json

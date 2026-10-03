@@ -97,8 +97,8 @@ class GainSink:
     def __init__(self, player: Player, gain: float) -> None:
         self.player, self.gain = player, gain
 
-    def play(self, audio: np.ndarray) -> None:
-        self.player.play(audio * self.gain)
+    def play(self, audio: np.ndarray, protected: bool = False) -> None:
+        self.player.play(audio * self.gain, protected=protected)
 
 
 class QuietUI:

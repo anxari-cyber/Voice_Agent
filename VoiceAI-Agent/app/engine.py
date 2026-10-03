@@ -87,6 +87,19 @@ def build_engine(
                          speaker_override=settings.speaker_device, log=log)
     audio.start(monitor=False)
     progress("devices", "done", mic.device.label if mic.is_open else "waiting for a microphone")
+    source, canceller = audio, None
+    if settings.aec:  # echo cancellation in the local audio layer (voice/aec.py)
+        try:
+            from voice.aec import EchoCancelledSource, EchoCanceller
+
+            hint = player.output_latency_ms + (mic._stream.latency * 1000 if mic._stream is not None else 0.0)
+            canceller = EchoCanceller(delay_hint_ms=hint or 60.0, noise_suppression=settings.aec_noise_suppression,
+                                      warmup_s=settings.aec_warmup_s)
+            player.on_played = canceller.feed_reverse
+            source = EchoCancelledSource(audio, canceller)
+        except Exception as error:  # noqa: BLE001 - no AEC means no barge-in, not no agent
+            log(f"Echo cancellation is not available ({error}); barge-in is off")
+    bargein = settings.bargein and canceller is not None
 
     builder = PromptBuilder.from_file(settings.system_prompt_file, settings.llm_num_ctx, settings.llm_max_tokens)
     llm = OllamaLLM(settings.llm_url, settings.llm_model, settings.llm_num_ctx, settings.llm_max_tokens)
@@ -129,16 +142,24 @@ def build_engine(
 
         turn_detector = SmartTurn(settings.models_dir / "smart_turn" / "smart-turn-v3.2-cpu.onnx",
                                   threshold=settings.smart_turn_threshold)
-    frontend = AudioFrontEnd(audio, vad, stt, pre_roll_ms=settings.pre_roll_ms,
+    frontend = AudioFrontEnd(source, vad, stt, pre_roll_ms=settings.pre_roll_ms,
                              join_window_ms=settings.join_window_ms, latency=latency,
                              min_speech_ms=settings.min_speech_ms, on_ignored=on_ignored,
                              utterance_log=utterances, turn_detector=turn_detector,
                              max_wait_ms=settings.smart_turn_max_wait_ms,
-                             entity_wait_ms=settings.entity_wait_ms, entity_max_ms=settings.entity_max_ms)
-    audio.on_mic_change = frontend.reset_audio
+                             entity_wait_ms=settings.entity_wait_ms, entity_max_ms=settings.entity_max_ms,
+                             bargein=bargein)
+
+    def on_mic_change() -> None:
+        frontend.reset_audio()
+        if canceller is not None:
+            canceller.reset()  # a new echo path: measure the delay and converge again
+
+    audio.on_mic_change = on_mic_change
     orchestrator = Orchestrator(frontend, llm, builder, Memory(), tts, player, latency=latency,
                                 warmer=warmer, chunker_factory=ClauseChunker, ui=ui,
-                                speculate=settings.speculate)
+                                speculate=settings.speculate, bargein=bargein, canceller=canceller,
+                                backchannel_max_ms=settings.backchannel_max_ms, vad_end_ms=settings.vad_end_ms)
     audio.start_monitor()
     return Engine(settings, orchestrator, frontend, audio, mic, player, tts, latency,
                   time.perf_counter() - started)

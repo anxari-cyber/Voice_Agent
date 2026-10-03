@@ -4,6 +4,12 @@ Audio is queued as float32 chunks. The sound card pulls 20 ms blocks from the qu
 callback thread. `stop()` empties the queue, so the very next block is silence.
 `played_samples` counts only audio that actually reached the sound card, which later lets
 the agent remember exactly how much of its answer the user heard.
+
+Barge-in (plan 1b step 4): `pause()` silences the next block but keeps the queue, so a false
+interruption (a cough, "mm-hmm") can `resume()` where it stopped. Chunks queued with
+`protected=True` (bank details, a phone number) can't be cut: a pause or stop that comes in the
+middle of them takes effect when the protected run ends. `on_played(block, rate)` receives the
+exact audio the sound card took (the echo canceller's reverse stream, voice/aec.py).
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ class Player:
         self.requested_device = device
         self.block_size = sample_rate * block_ms // 1000
         self.on_event = on_event
-        self._queue: deque[np.ndarray] = deque()
+        self._queue: deque[tuple[np.ndarray, bool]] = deque()  # (chunk, protected)
         self._offset = 0  # read position inside the first queued chunk
         self._lock = threading.Lock()
         self._was_playing = False
@@ -54,6 +60,10 @@ class Player:
         self.available = True
         self.last_callback = 0.0
         self.callbacks = 0
+        self._paused = False
+        self._pause_pending = False  # pause when the protected run ends
+        self._pause_event = False  # report "playback_paused" from the callback
+        self.on_played: Callable[[np.ndarray, int], None] | None = None  # echo canceller reverse feed
 
     # -- lifecycle -------------------------------------------------------------------------
     def start(self) -> None:
@@ -154,8 +164,9 @@ class Player:
         return self._stream is not None and time.perf_counter() - self.last_callback < max_gap_s
 
     # -- control ---------------------------------------------------------------------------
-    def play(self, audio: np.ndarray) -> None:
-        """Queue audio (float32 mono at `sample_rate`). Returns immediately."""
+    def play(self, audio: np.ndarray, protected: bool = False) -> None:
+        """Queue audio (float32 mono at `sample_rate`). Returns immediately. `protected` audio
+        can't be interrupted (pause/stop wait until the protected run has played)."""
         if not self.available:
             return  # no working speaker right now (unplugged / reconnecting)
         chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
@@ -163,20 +174,58 @@ class Player:
             chunk = self._resampler.process(chunk)
         if chunk.size:
             with self._lock:
-                self._queue.append(chunk)
+                self._queue.append((chunk, protected))
                 self.starved_blocks += self._maybe_gap  # the queue ran dry, then audio came
                 self._maybe_gap = 0
 
     def stop(self) -> None:
-        """Drop everything queued. The next audio block the sound card asks for is silence."""
+        """Drop everything queued. The next audio block the sound card asks for is silence,
+        unless a protected run is playing: that run is finished first, the rest is dropped."""
         with self._lock:
-            self._queue.clear()
-            self._offset = 0
+            keep = self._protected_run()
+            for _ in range(len(self._queue) - keep):
+                self._queue.pop()
+            if not keep:
+                self._offset = 0
             self._stop_requested = self._was_playing
             self._streaming = False
             self._maybe_gap = 0
+            self._paused = self._pause_pending = False
         if self._resampler is not None:
             self._resampler.reset()
+
+    def _protected_run(self) -> int:
+        """Queued chunks (from the head) that must still play: the protected run in progress."""
+        if not self._queue or not self._queue[0][1] or (self._offset == 0 and not self._was_playing):
+            return 0
+        count = 0
+        for _, protected in self._queue:
+            if not protected:
+                break
+            count += 1
+        return count
+
+    def pause(self) -> bool:
+        """Silence the speaker but keep the queue (barge-in). Returns True if it's silent from
+        the next block, False if a protected run is playing (it pauses when the run ends)."""
+        with self._lock:
+            if self._protected_run():
+                self._pause_pending = True
+                return False
+            if not self._paused:
+                self._paused = True
+                self._pause_event = bool(self._queue)
+            return True
+
+    def resume(self) -> None:
+        """Go on where pause() stopped (a false interruption)."""
+        with self._lock:
+            self._paused = self._pause_pending = False
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused or self._pause_pending
 
     def reset_counter(self) -> None:
         with self._lock:
@@ -191,6 +240,7 @@ class Player:
         """Audio is on its way: from the first played block on, an empty queue is a gap."""
         with self._lock:
             self._streaming = True
+            self._paused = self._pause_pending = False  # a new answer never starts paused
 
     def end_utterance(self) -> None:
         with self._lock:
@@ -219,8 +269,12 @@ class Player:
         out = outdata[:, 0]
         written = 0
         with self._lock:
-            while written < frames and self._queue:
-                chunk = self._queue[0]
+            paused_now = False
+            while written < frames and self._queue and not self._paused:
+                chunk, protected = self._queue[0]
+                if self._pause_pending and not protected:  # the protected run has ended
+                    self._paused, self._pause_pending, paused_now = True, False, True
+                    break
                 take = min(frames - written, len(chunk) - self._offset)
                 out[written : written + take] = chunk[self._offset : self._offset + take]
                 written += take
@@ -234,11 +288,17 @@ class Player:
             started = written > 0 and not self._was_playing
             stopped = self._stop_requested
             self._stop_requested = False
-            self._was_playing = bool(self._queue) or (written == frames)
+            paused_now = paused_now or self._pause_event
+            self._pause_event = False
+            self._was_playing = (bool(self._queue) or (written == frames)) and not self._paused
         out[written:] = 0.0
+        if self.on_played is not None:
+            self.on_played(out, self.stream_rate)
         if self.on_event:
             now = time.perf_counter()
             if stopped:
                 self.on_event("playback_stopped", now)
+            if paused_now:
+                self.on_event("playback_paused", now)
             if started:
                 self.on_event("playback_start", now)

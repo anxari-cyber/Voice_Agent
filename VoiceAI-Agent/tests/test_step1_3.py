@@ -195,7 +195,9 @@ def test_worker_records_samples_and_start_of_every_clause() -> None:
     assert all(c.samples == 4800 and c.done for c in worker.clauses)
     assert worker.total_samples == sum(len(c) for c in sink.chunks) == 14_400
     assert events.count("tts_first_audio") == 1
-    assert worker.heard_text(5000) == "Okay. Let me check that for you,"
+    assert worker.heard_text(5000) == "Okay."  # 200 samples of the next clause: no word yet
+    assert worker.heard_text(7200) == "Okay. Let me check"  # half of it: 3 of its 6 words
+    assert worker.heard_text(9600) == "Okay. Let me check that for you,"
     assert worker.heard_text(0) == ""
     worker.close()
 

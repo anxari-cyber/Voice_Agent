@@ -20,6 +20,7 @@ from typing import Protocol
 
 import numpy as np
 
+from pipeline.bargein import is_protected
 from pipeline.normalize import speakable
 from voice.tts import TTS
 
@@ -35,6 +36,7 @@ class ClauseAudio:
     start_sample: int  # position in this turn's audio (TTS sample rate)
     samples: int = 0  # samples queued so far, including the trailing pause
     done: bool = False  # all of its audio was queued (not cut by a cancel)
+    protected: bool = False  # bank details / phone number: played to the end, even over barge-in
 
 
 class TTSWorker:
@@ -51,6 +53,8 @@ class TTSWorker:
         self.clauses: list[ClauseAudio] = []
         self.total_samples = 0
         self._first_audio_sent = False
+        self._protect_generation = -1  # a protected clause of this generation survives cancel()
+        self._clause: ClauseAudio | None = None  # the clause being synthesised
         self._thread = threading.Thread(target=self._run, name="tts-worker", daemon=True)
         self._thread.start()
 
@@ -72,17 +76,23 @@ class TTSWorker:
             self._queue.put((self._generation, index, text))  # under the lock: see _run()
         return index
 
-    def cancel(self) -> None:
+    def cancel(self, keep_protected: bool = False) -> None:
+        """Drop queued clauses and stop the one being synthesised. With `keep_protected`
+        (barge-in), a protected clause being synthesised is finished first."""
         with self._lock:
+            clause = self._clause
+            keep = keep_protected and clause is not None and clause.protected and not clause.done
+            self._protect_generation = self._generation if keep else -1
             self._generation += 1
         while True:
             try:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
-        self.tts.cancel()
+        if not keep:
+            self.tts.cancel()
+            self._idle.set()
         self.on_event("tts_cancel", time.perf_counter())
-        self._idle.set()
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         """True once every submitted clause has been synthesised and queued to the sink."""
@@ -93,11 +103,29 @@ class TTSWorker:
         self._queue.put(None)
         self._thread.join(timeout=5)
 
-    def heard_text(self, played_samples: int) -> str:
-        """Clauses the user has heard (fully or partly) after `played_samples` of this turn."""
+    def heard_text(self, played_samples: int, whole_clauses: bool = False) -> str:
+        """What the user heard after `played_samples` of this turn: whole clauses, and of a
+        clause cut by a barge-in only the words that played (by their share of its audio), or
+        nothing of it with `whole_clauses`."""
         with self._lock:
-            return " ".join(c.text for c in self.clauses
-                            if 0 <= c.start_sample < played_samples)
+            parts = []
+            for c in self.clauses:
+                if not 0 <= c.start_sample < played_samples:
+                    continue
+                heard = played_samples - c.start_sample
+                if c.done and heard >= c.samples:
+                    parts.append(c.text)
+                    continue
+                if whole_clauses:
+                    continue
+                words = c.text.split()
+                total = c.samples if c.done else max(c.samples, heard)
+                count = int(len(words) * min(1.0, heard / total)) if total else 0
+                if count >= len(words):
+                    parts.append(c.text)
+                elif count:
+                    parts.append(" ".join(words[:count]))
+            return " ".join(parts)
 
     # -- worker thread -----------------------------------------------------------------------
     def _run(self) -> None:
@@ -111,10 +139,15 @@ class TTSWorker:
             with self._lock:
                 clause = self.clauses[index]
                 clause.start_sample = self.total_samples
+                clause.protected = is_protected(text)
+                self._clause = clause
             for chunk in self.tts.synthesize_stream(speakable(text)):  # no emoji / markdown spoken
-                if generation != self._generation:
+                if generation != self._generation and generation != self._protect_generation:
                     break
-                self.sink.play(chunk)
+                if clause.protected:
+                    self.sink.play(chunk, protected=True)
+                else:
+                    self.sink.play(chunk)
                 with self._lock:
                     clause.samples += len(chunk)
                     self.total_samples += len(chunk)
@@ -123,7 +156,10 @@ class TTSWorker:
                 if first:
                     self.on_event("tts_first_audio", time.perf_counter())
             else:
-                clause.done = generation == self._generation
+                clause.done = generation in (self._generation, self._protect_generation)
             with self._lock:  # same lock as submit(), so "empty" and "idle" can't disagree
+                self._clause = None
+                if generation == self._protect_generation:
+                    self._protect_generation = -1
                 if self._queue.empty():
                     self._idle.set()

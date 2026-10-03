@@ -48,7 +48,7 @@ class GainSink:
         self.player = player
         self.gain = gain
 
-    def play(self, audio: np.ndarray) -> None:
+    def play(self, audio: np.ndarray, protected: bool = False) -> None:
         self.player.play(audio * self.gain)
 
 
@@ -142,7 +142,7 @@ def cancel_test(tts, player: Player) -> tuple[int, float]:
     sink_chunks: list[float] = []
 
     class CountingSink:
-        def play(self, audio: np.ndarray) -> None:
+        def play(self, audio: np.ndarray, protected: bool = False) -> None:
             sink_chunks.append(time.perf_counter())
 
     worker = TTSWorker(tts, CountingSink())

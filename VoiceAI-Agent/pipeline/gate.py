@@ -16,19 +16,19 @@ class AudioGate:
     def __init__(self, sink) -> None:
         self.sink = sink
         self._lock = threading.Lock()
-        self._held: list[np.ndarray] = []
+        self._held: list[tuple[np.ndarray, bool]] = []  # (chunk, protected)
         self.released = False
         self.discarded = False
         self.decided = threading.Event()  # set by release() or discard()
 
-    def play(self, audio: np.ndarray) -> None:
+    def play(self, audio: np.ndarray, protected: bool = False) -> None:
         with self._lock:
             if self.discarded:
                 return
             if not self.released:
-                self._held.append(audio)
+                self._held.append((audio, protected))
                 return
-        self.sink.play(audio)
+        _play(self.sink, audio, protected)
 
     def release(self) -> None:
         with self._lock:
@@ -36,8 +36,8 @@ class AudioGate:
                 return
             self.released = True
             held, self._held = self._held, []
-            for chunk in held:  # under the lock: later chunks can't overtake the held ones
-                self.sink.play(chunk)
+            for chunk, protected in held:  # under the lock: later chunks can't overtake the held ones
+                _play(self.sink, chunk, protected)
         self.decided.set()
 
     def discard(self) -> None:
@@ -51,7 +51,7 @@ class AudioGate:
     @property
     def held_samples(self) -> int:
         with self._lock:
-            return sum(len(c) for c in self._held)
+            return sum(len(c) for c, _ in self._held)
 
 
 class GateSwitch:
@@ -60,7 +60,15 @@ class GateSwitch:
     def __init__(self) -> None:
         self.gate: AudioGate | None = None
 
-    def play(self, audio: np.ndarray) -> None:
+    def play(self, audio: np.ndarray, protected: bool = False) -> None:
         gate = self.gate
         if gate is not None:
-            gate.play(audio)
+            gate.play(audio, protected)
+
+
+def _play(sink, audio: np.ndarray, protected: bool) -> None:
+    """Pass the protected flag only when set: simple sinks only take `play(audio)`."""
+    if protected:
+        sink.play(audio, protected=True)
+    else:
+        sink.play(audio)

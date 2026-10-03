@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     min_speech_ms: int = 350  # shorter turns (clicks, breaths, noise) are ignored
     save_utterances: bool = False  # diagnostics: keep the last 20 things you said (logs/utterances)
     bargein_min_ms: int = 160
+    # Barge-in (plan 1b step 4): the mic stays live while Nexa talks. Needs echo cancellation.
+    bargein: bool = True
+    aec: bool = True  # WebRTC echo cancellation on the local mic (voice/aec.py)
+    aec_noise_suppression: bool = True
+    aec_warmup_s: float = 2.0  # seconds of Nexa's voice before barge-in pauses instantly
+    backchannel_max_ms: int = 500  # "yeah" / "okay" shorter than this doesn't stop Nexa
     smart_turn: bool = True  # semantic end-of-turn detection (voice/turn_detector.py)
     smart_turn_threshold: float = 0.8  # best of 0.5-0.9 (2026-10-01): 0 normal sentences slowed
     smart_turn_max_wait_ms: int = 1600  # sentence judged unfinished: answer anyway after this silence

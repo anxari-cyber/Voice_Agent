@@ -44,7 +44,7 @@ class GainSink:
     def __init__(self, player: Player, gain: float) -> None:
         self.player, self.gain = player, gain
 
-    def play(self, audio: np.ndarray) -> None:
+    def play(self, audio: np.ndarray, protected: bool = False) -> None:
         self.player.play(audio * self.gain)
 
 

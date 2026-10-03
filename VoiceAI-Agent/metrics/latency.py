@@ -39,6 +39,10 @@ EVENTS = (
     "playback_stopped",
     "llm_request",
     "llm_slow",
+    "bargein_start",  # the user spoke over the answer: the speaker pauses
+    "bargein_stop",  # ... the speaker went silent (ms from the speech start)
+    "bargein_decision",  # resume (backchannel / cough / echo) or interrupt
+    "bargein_interrupt",  # the answer was cancelled
 )
 _KNOWN = frozenset(EVENTS)
 _STOP = object()

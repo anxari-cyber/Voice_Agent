@@ -491,3 +491,26 @@ Scripted conversation (`bench/conversation_test.py`): the real pipeline (VAD, Pa
 - **Decoder confidence:** Parakeet token logprobs. Measured: the final "." of 20 full sentences was always ≥ −0.02; on 60 cut clips it was mostly −0.1 to −0.8. An unsure end ("." < −0.15, or the last word < −0.3 without punctuation) counts as unfinished. Cost: 2 complete sentences in the pause test waited 1.3–1.4 s.
 - **Remaining pause cut-offs** ("Run all the unit", "Delete the temporary file.") end on words the decoder is sure of: they need barge-in continuation.
 - **num_ctx stays 4096:** 8192 fits (+0.7 GB VRAM) and cut cache rebuilds from 3 to 1 in 120 turns, but that one rebuild cost 1.5 s and p50 was ~3% slower.
+
+### Section 2 results: echo cancellation + barge-in (2026-10-03, plan 1b steps 3 + 4)
+
+**What was built:** `voice/aec.py` (WebRTC APM AEC3 via LiveKit, 10 ms frames, the player's exact output as the reverse stream, stream delay measured online by GCC-PHAT, warm-up tracking) in the local audio layer; `pipeline/bargein.py` (backchannel / false alarm / echo / real interruption, protected clauses); Player pause / resume / protected chunks; the orchestrator keeps listening while Nexa speaks (non-blocking answers). Memory keeps only the clauses the user heard to the end; talked over before 0.3 s of audio = the next words continue the turn.
+
+**Bench** (`bench/bargein_test.py`, no mic was connected, so a simulated room drives the real pipeline in real time): laptop speakers = 20 + 20 ms latency, 180 ms reverb, speaker distortion, echo **+3 dB louder than the user** (hard case); laptop-low = echo −3 dB; Bluetooth earbuds = 150 ms output latency, echo −29 dB.
+
+| | laptop (+3 dB echo) | laptop-low (−3 dB) | earbuds |
+|---|---|---|---|
+| Interruptions stopped | 19/20 | 19/20 | 10/10 |
+| **Stop time M5** (VAD speech start → speaker silent, incl. output latency) | p50 94, max 116 ms | p50 94, max 116 ms | p50 246, max 261 ms (150 ms of it is the earbuds' own buffer) |
+| Stop time from the very first sound of the voice | p50 328 ms | p50 232 ms | p50 297 ms |
+| Follow-up answer correct | 16/20 | 19/20 | 10/10 |
+| Memory = only what was heard | 20/20 | 19/20 | 10/10 |
+| Self-interruptions while Nexa talks | **0 in 325 s** | 0 in 317 s | 0 in 140 s |
+| Backchannels / coughs-clicks-knock: Nexa kept talking | 4/6 · 3/3 | 4/6 · 3/3 | 4/6 · 3/3 |
+| Protected segment (account number) | plays to its end, then pauses | — | plays to its end |
+
+- **Measured delays:** AEC delay estimate exact (40 / 120 / 200 ms in the simulation); VAD needs 79–113 ms (p50) after the first audible sample even with no echo, so "< 150 ms from the first sound" is not reachable with a VAD; M5 is measured from the VAD's speech start.
+- **Failures on the hard laptop profile:** when Nexa's echo is louder than the user, AEC3's double-talk suppression can swallow a whole interruption (2/20: "No, I mean green tea", "What was the first tip again?"). At −3 dB echo it didn't happen. The other misses were STT/LLM errors ("capital of Japan" heard as "capital to pay", "2 plus -2 is 0").
+- **Backchannel misses** are STT errors on synthetic hums: "Mm-hmm" → "Bam.", "Uh-huh" → "Yeah, I think."
+- **Found and fixed by the bench:** memory fragments ("The internet began as...", "... —") made the model copy them after many interruptions → memory now keeps whole heard clauses only; a leaked "Okay" paused Nexa once at VAD threshold 0.4 → threshold 0.5 while Nexa's own voice is loud.
+- **Regression:** normal 20 turns M1 p50 / p95 **679 / 735 ms** (was 669 / 721: +1.5%), 0 cut-offs.

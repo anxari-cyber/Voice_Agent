@@ -28,6 +28,8 @@ dependencies = [
     # Nexa desktop window (Edge WebView2 on Windows) and its local server
     "pywebview>=5.0",
     "websockets>=13.0",
+    # WebRTC audio processing (echo cancellation for barge-in, voice/aec.py). Apache-2.0.
+    "livekit>=1.1.20",
 ]
 
 [project.optional-dependencies]

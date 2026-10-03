@@ -475,3 +475,19 @@ Scripted conversation (`bench/conversation_test.py`): the real pipeline (VAD, Pa
 
 - Idara Al Khair questions fail because the model doesn't know them, and it correctly says "I don't know" instead of inventing (the 2 unanswerable ones pass). RAG (step 7) should fix this.
 - **Judge caveat:** qwen3:14b accepted "seventeen times six is one hundred and twenty" (wrong: 102) as correct. Math answers need an exact check, not an LLM judge.
+
+### Section 1 results: turn-taking (entity mode + fixes, 2026-10-02, commits b029503 + db0f785)
+
+| Metric | Before | Now |
+|---|---|---|
+| Entity cut-offs (24 dictated numbers / emails / addresses / spellings) | 50% | **0%** |
+| Entity turn latency p50 / p95 | 1216 / 2526 ms (2.5 s max wait) | **906 / 1823 ms** (1.8 s max wait) |
+| "Stop the task." | 1626 ms (Smart Turn 0.37, held to the cap) | **721 ms** |
+| Cut-offs, 800 ms mid-sentence pause | 25% (timing-based count) | **8%** (2/24) |
+| Normal 20 turns M1 p50 / p95 | 630 / 714 ms | **669 / 721 ms** (+6%, within 10%), 0 cut-offs |
+
+- **Entity mode** (`pipeline/entity.py`): dictation is recognised from the transcript's shape (digit runs, "at … dot", single letters, address nouns + numbers, a field being given) or from Nexa having asked for one. It waits 1.2 s, or 1.8 s right after a digit group / letter, and commits at normal speed once the entity looks complete (11-digit phone / +92, 13-digit CNIC, 4-digit PIN, 6-digit OTP, email with a known domain ending).
+- **Short commands:** stop / cancel / pause / never mind always commit at once; short complete sentences (≤ 4 words, end punctuation) accept Smart Turn ≥ 0.2.
+- **Decoder confidence:** Parakeet token logprobs. Measured: the final "." of 20 full sentences was always ≥ −0.02; on 60 cut clips it was mostly −0.1 to −0.8. An unsure end ("." < −0.15, or the last word < −0.3 without punctuation) counts as unfinished. Cost: 2 complete sentences in the pause test waited 1.3–1.4 s.
+- **Remaining pause cut-offs** ("Run all the unit", "Delete the temporary file.") end on words the decoder is sure of: they need barge-in continuation.
+- **num_ctx stays 4096:** 8192 fits (+0.7 GB VRAM) and cut cache rebuilds from 3 to 1 in 120 turns, but that one rebuild cost 1.5 s and p50 was ~3% slower.

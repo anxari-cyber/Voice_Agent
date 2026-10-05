@@ -1,16 +1,20 @@
 """Choose the speech recogniser by measuring it on your own voice (plan steps A1 + A2, A5).
 
 Every enabled candidate in settings.stt_candidates_file decodes your recordings (folders made
-by bench.record_commands; Kokoro-made folders are skipped unless --include-synthetic). For each:
+by bench.record_commands). For each candidate, per bandwidth group (narrowband = phone-call
+8 kHz audio, wideband; voice/bandwidth.py, measured per take):
 - WER (metrics/wer.py normalisation), decode time p50 / p95, timestamps (needed for streaming);
-- word confidence calibration: the log-probability of words it got right vs wrong. From that
-  the thresholds for "please repeat" (A5: best split right/wrong) and for vocabulary correction
-  (looser: catches 90% of the wrong words) are suggested.
-The best = lowest WER among models with p95 decode <= settings.stt_max_decode_ms (and
-timestamps). --apply writes it and the calibrated thresholds into .env (the model stays
-switchable there: VOICEAI_STT_ONNX_MODEL / _DIR / VOICEAI_STT_QUANTIZATION).
+- word confidence calibration (log-probability of right vs wrong words) -> suggested limits
+  for "please repeat" (A5) and vocabulary correction. Only from WIDEBAND takes: on phone-call
+  audio the recogniser guesses, and limits learnt there are wrong for a decent mic.
+Best = lowest WER (on your takes) among models with timestamps and p95 decode <=
+settings.stt_max_decode_ms.
 
-Usage: python -m bench.stt_bakeoff [folders...] [--apply] [--include-synthetic]
+--apply writes the best model (and the wideband-calibrated limits, if any) into .env, only when
+it is safe: real recordings only (a mic + host API in the manifest; nothing synthetic), and at
+least two candidates that actually ran (otherwise it isn't a comparison).
+
+Usage: python -m bench.stt_bakeoff [folders...] [--apply] [--include-synthetic] [--only NAME ...]
 """
 
 from __future__ import annotations
@@ -26,11 +30,18 @@ import numpy as np
 
 from config.settings import PROJECT_DIR, load_settings
 from metrics.wer import normalize, word_errors
+from voice.bandwidth import measure
 
 ROOT = Path("bench/data/commands")
 
 
-def recordings(folders: list[str], include_synthetic: bool) -> list[dict]:
+def is_real(record: dict) -> bool:
+    """Recorded from a mic by bench.record_commands (synthetic sets have no mic / host API)."""
+    mic, host = str(record.get("mic", "")), str(record.get("host_api", ""))
+    return bool(mic) and host not in ("", "none") and not mic.lower().startswith("kokoro")
+
+
+def recordings(folders: list[str], include_synthetic: bool, settings) -> list[dict]:
     chosen = [ROOT / f for f in folders] if folders else sorted(p for p in ROOT.iterdir() if p.is_dir())
     out = []
     for folder in chosen:
@@ -43,11 +54,14 @@ def recordings(folders: list[str], include_synthetic: bool) -> list[dict]:
                 record = json.loads(line)
                 records[record["file"]] = record  # a re-recorded take: the last one wins
         for record in records.values():
-            if not include_synthetic and str(record.get("mic", "")).lower().startswith("kokoro"):
-                continue  # made by the TTS, not your voice
+            real = is_real(record)
+            if not real and not include_synthetic:
+                continue
             with wave.open(str(folder / record["file"]), "rb") as file:
                 audio = np.frombuffer(file.readframes(file.getnframes()), dtype=np.int16).astype(np.float32) / 32768
-            out.append({**record, "folder": folder.name, "audio": audio})
+            band = record.get("bandwidth") or measure(audio, settings).as_dict()  # old takes: measure now
+            out.append({**record, "folder": folder.name, "audio": audio, "real": real,
+                        "band": "narrowband" if band.get("narrowband") else "wideband", "bandwidth": band})
     return out
 
 
@@ -86,15 +100,32 @@ def thresholds(outcomes: list[tuple[float, bool]]) -> dict:
             "flags_right_words_at_repeat_limit": round(sum(low < best for low in right) / len(right), 3)}
 
 
+def ensure_downloaded(candidate: dict, models_dir: Path) -> None:
+    """onnx-asr treats an existing folder as offline, so a half-finished download never
+    completes: fetch the missing files (resumable) from the model's Hugging Face repo first."""
+    from huggingface_hub import snapshot_download
+    from onnx_asr.resolver import model_repos
+
+    model = candidate["model"]
+    repo = model if "/" in model else model_repos.get(model)
+    if repo is None:
+        return  # a local-only model: nothing to download
+    quantization = candidate.get("quantization", "")
+    ignore = None if quantization else ["*int8*", "*fp16*"]  # full precision: skip quantized copies
+    allow = ["*.json", "*.txt", "*.yaml", f"*{quantization}*"] if quantization else None
+    snapshot_download(repo, local_dir=models_dir / candidate["dir"], allow_patterns=allow, ignore_patterns=ignore)
+
+
 def evaluate(candidate: dict, data: list[dict], models_dir: Path) -> dict:
     from voice.stt import ParakeetSTT, join_words
 
     started = time.perf_counter()
+    ensure_downloaded(candidate, models_dir)
     engine = ParakeetSTT(models_dir / candidate["dir"], model=candidate["model"],
                          quantization=candidate.get("quantization", ""))
     load_s = time.perf_counter() - started
-    errors = words_total = 0
-    times, outcomes, samples = [], [], []
+    groups: dict[str, dict] = {}
+    times, samples = [], []
     timestamps = True
     for record in data:
         t0 = time.perf_counter()
@@ -106,24 +137,32 @@ def evaluate(candidate: dict, data: list[dict], models_dir: Path) -> dict:
         times.append((time.perf_counter() - t0) * 1000)
         text = join_words([w for w, _ in words])
         wer = word_errors(record["text"], text)
-        errors += wer.errors
-        words_total += wer.words
-        outcomes += word_outcomes(record["text"], words)
+        group = groups.setdefault(record["band"], {"errors": 0, "words": 0, "takes": 0, "outcomes": []})
+        group["errors"] += wer.errors
+        group["words"] += wer.words
+        group["takes"] += 1
+        group["outcomes"] += word_outcomes(record["text"], words)
         if wer.errors and len(samples) < 8:
-            samples.append({"said": record["text"], "heard": text})
+            samples.append({"said": record["text"], "heard": text, "band": record["band"]})
+    errors = sum(g["errors"] for g in groups.values())
+    words_total = sum(g["words"] for g in groups.values())
+    by_band = {band: {"takes": g["takes"], "wer": round(g["errors"] / max(1, g["words"]), 4),
+                      "confidence": thresholds(g["outcomes"])} for band, g in groups.items()}
     return {"name": candidate["name"], "model": candidate["model"], "dir": candidate["dir"],
             "quantization": candidate.get("quantization", ""), "load_s": round(load_s, 1),
-            "wer": round(errors / max(1, words_total), 4), "decode_ms_p50": round(float(np.percentile(times, 50))),
+            "wer": round(errors / max(1, words_total), 4), "by_band": by_band,
+            "decode_ms_p50": round(float(np.percentile(times, 50))),
             "decode_ms_p95": round(float(np.percentile(times, 95))), "timestamps": timestamps,
-            "confidence": thresholds(outcomes), "mistakes": samples}
+            # limits for A5 / vocabulary: wideband takes only (None when there are none)
+            "confidence": by_band.get("wideband", {}).get("confidence"), "mistakes": samples}
 
 
 def apply(best: dict) -> list[str]:
-    """Write the chosen model and calibrated thresholds into .env (other lines are kept)."""
+    """Write the chosen model (and wideband-calibrated limits) into .env (other lines kept)."""
     values = {"VOICEAI_STT_ENGINE": "parakeet", "VOICEAI_STT_ONNX_MODEL": best["model"],
               "VOICEAI_STT_ONNX_DIR": best["dir"], "VOICEAI_STT_QUANTIZATION": best["quantization"]}
     for key in ("repeat_word_logprob", "vocabulary_unsure_logprob"):
-        if best["confidence"].get(key) is not None:
+        if best["confidence"] and best["confidence"].get(key) is not None:
             values[f"VOICEAI_{key.upper()}"] = str(best["confidence"][key])
     env = PROJECT_DIR / ".env"
     lines = env.read_text(encoding="utf-8").splitlines() if env.exists() else []
@@ -132,21 +171,34 @@ def apply(best: dict) -> list[str]:
     return [f"{k}={v}" for k, v in values.items()]
 
 
+def apply_refusal(data: list[dict], results: list[dict], best: dict | None) -> str:
+    """Why --apply must not write anything, or "" when it is safe."""
+    if any(not r["real"] for r in data):
+        return "synthetic recordings are included (use only folders recorded with bench.record_commands)"
+    if len(results) < 2:
+        return f"only {len(results)} candidate(s) ran: that is not a comparison (need at least 2)"
+    if best is None:
+        return "no candidate has timestamps and a p95 decode under stt_max_decode_ms"
+    return ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folders", nargs="*", help="recording folders in bench/data/commands (default: all)")
-    parser.add_argument("--apply", action="store_true", help="write the winner + thresholds into .env")
-    parser.add_argument("--include-synthetic", action="store_true", help="also use Kokoro-made recordings")
+    parser.add_argument("--apply", action="store_true", help="write the winner (+ wideband limits) into .env")
+    parser.add_argument("--include-synthetic", action="store_true", help="also use TTS-made sets (never with --apply)")
     parser.add_argument("--only", nargs="*", default=[], help="candidate names to run (default: all enabled)")
     args = parser.parse_args()
     settings = load_settings()
-    data = recordings(args.folders, args.include_synthetic)
+    data = recordings(args.folders, args.include_synthetic, settings)
     if not data:
         raise SystemExit("No recordings of your voice yet. Record some first:\n"
-                         "  python -m bench.record_commands --label airpods --questions iak")
+                         "  python -m bench.record_commands --questions iak")
+    bands = {band: sum(r["band"] == band for r in data) for band in ("wideband", "narrowband")}
+    print(f"{len(data)} recordings from {sorted({r['folder'] for r in data})}: "
+          f"{bands['wideband']} wideband, {bands['narrowband']} narrowband (phone-call quality)")
     spec = json.loads(Path(settings.stt_candidates_file).read_text(encoding="utf-8"))
     candidates = [c for c in spec["candidates"] if (c["name"] in args.only if args.only else c.get("enabled", True))]
-    print(f"{len(data)} recordings from {sorted({r['folder'] for r in data})}; {len(candidates)} candidates")
     results = []
     for candidate in candidates:
         print(f"  {candidate['name']}: loading / downloading...", flush=True)
@@ -156,23 +208,42 @@ def main() -> None:
             print(f"    failed: {error}")
             continue
         results.append(result)
-        c = result["confidence"]
-        print(f"    WER {result['wer']:.1%} | decode p50 {result['decode_ms_p50']} p95 {result['decode_ms_p95']} ms"
-              f" | timestamps {result['timestamps']} | repeat limit {c.get('repeat_word_logprob')}"
-              f" (J {c.get('split_quality_j')}), vocabulary limit {c.get('vocabulary_unsure_logprob')}", flush=True)
+        groups = " | ".join(f"{band} WER {g['wer']:.1%} ({g['takes']})" for band, g in result["by_band"].items())
+        c = result["confidence"] or {}
+        print(f"    {groups} | decode p50 {result['decode_ms_p50']} p95 {result['decode_ms_p95']} ms"
+              f" | timestamps {result['timestamps']} | wideband limits: repeat {c.get('repeat_word_logprob')},"
+              f" vocabulary {c.get('vocabulary_unsure_logprob')}", flush=True)
     usable = [r for r in results if r["timestamps"] and r["decode_ms_p95"] <= settings.stt_max_decode_ms]
     best = min(usable, key=lambda r: (r["wer"], r["decode_ms_p95"])) if usable else None
-    report = {"recordings": len(data), "folders": sorted({r["folder"] for r in data}),
+    folder_bands = {}
+    for record in data:
+        entry = folder_bands.setdefault(record["folder"], {"takes": 0, "narrowband": 0, "high_share": []})
+        entry["takes"] += 1
+        entry["narrowband"] += record["band"] == "narrowband"
+        if record["bandwidth"].get("high_share") is not None:
+            entry["high_share"].append(record["bandwidth"]["high_share"])
+    for entry in folder_bands.values():
+        shares = entry.pop("high_share")
+        entry["high_share_median"] = round(float(np.median(shares)), 5) if shares else None
+    refusal = apply_refusal(data, results, best)
+    report = {"recordings": len(data), "bands": bands, "bandwidth_by_folder": folder_bands,
+              "bandwidth_rule": {"cutoff_hz": settings.bandwidth_cutoff_hz,
+                                 "narrowband_share": settings.bandwidth_narrowband_share},
               "max_decode_ms": settings.stt_max_decode_ms, "results": results,
-              "best": best["name"] if best else None,
+              "best": best["name"] if best else None, "apply_refused": refusal or None,
               "current": settings.stt_onnx_model + ("-" + settings.stt_quantization if settings.stt_quantization else "")}
     out = Path("logs/scorecard")
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"stt-bakeoff-{time.strftime('%Y%m%d-%H%M%S')}.json"
     path.write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(f"Best: {report['best']} (report: {path})")
-    if args.apply and best:
-        print("Written to .env: " + ", ".join(apply(best)))
+    if bands["wideband"] == 0:
+        print("No wideband takes: the A5 / vocabulary limits stay as they are (phone-call audio can't calibrate them).")
+    if args.apply:
+        if refusal:
+            print(f"Not applied: {refusal}.")
+        else:
+            print("Written to .env: " + ", ".join(apply(best)))
 
 
 if __name__ == "__main__":

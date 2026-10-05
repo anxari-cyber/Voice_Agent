@@ -165,8 +165,17 @@ def build_engine(
                              unsure_rule=(settings.repeat_word_logprob, settings.repeat_min_words,
                                           settings.repeat_min_fraction))
 
+    from voice.bandwidth import NARROWBAND_WARNING, BandwidthMonitor
+
+    def bandwidth_result(result) -> None:
+        if result.narrowband:
+            log(f"[audio] {NARROWBAND_WARNING}")
+
+    audio.bandwidth = BandwidthMonitor(settings, on_result=bandwidth_result)
+
     def on_mic_change() -> None:
         frontend.reset_audio()
+        audio.bandwidth.reset()  # a new mic: measure its bandwidth again
         if canceller is not None:
             canceller.reset()  # a new echo path: measure the delay and converge again
 

@@ -126,6 +126,7 @@ class AudioFrontEnd:
         self.vocabulary = vocabulary  # pipeline.vocabulary.Vocabulary or None
         self.unsure_rule = unsure_rule  # (word log-probability, min words, min share) for A5, or None
         self.listen_log = listen_log  # listen test: every committed turn saved (audio + text)
+        self.speech_end_sample = 0  # where the last speech ended inside the utterance audio
         # While the agent answers, the VAD opens a segment faster (1 window instead of 2, and
         # threshold 0.4 between Nexa's words: ~35 ms sooner, measured 2026-10-03), so the speaker
         # pauses sooner. While Nexa's voice reaching the mic is loud the threshold stays 0.5:
@@ -268,7 +269,8 @@ class AudioFrontEnd:
                     self._mark("speech_start", at=happened)
                     self.emit(SpeechStart(happened))
                 elif event.kind == "speech_end" and self.stt.active:
-                    text = self.stt.finish(speech_end_sample=event.sample - origin)
+                    self.speech_end_sample = event.sample - origin  # in this utterance's audio
+                    text = self.stt.finish(speech_end_sample=self.speech_end_sample)
                     ready = time.perf_counter()
                     info = self.stt.last_final
                     speech_s += max(0.0, happened - segment_start)
@@ -329,7 +331,8 @@ class AudioFrontEnd:
                         self.vocabulary.add_told(name)
                 if self.listen_log is not None and self.listen_log.enabled:
                     self.listen_log.save(self.stt.audio(), pending.text, words=pending.words,
-                                         unsure=list(pending.unsure), why=pending.why)
+                                         unsure=list(pending.unsure), why=pending.why,
+                                         speech_end_sample=int(self.speech_end_sample))
                 self.emit(TurnCommit(pending.text, pending.speech_end, pending.final_ready, now,
                                      reason=pending.why, unsure=pending.unsure))
                 pending, gap = None, []

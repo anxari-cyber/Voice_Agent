@@ -73,6 +73,7 @@ class AudioManager:
         self.bluetooth = list(bluetooth or [])  # Windows drivers of Bluetooth endpoints (settings)
         self.handsfree = list(handsfree or [])  # ... of hands-free (call) endpoints
         self.prefer_non_bluetooth_mic = prefer_non_bluetooth_mic
+        self.bandwidth = None  # voice.bandwidth.BandwidthMonitor: is this mic narrowband?
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -110,7 +111,10 @@ class AudioManager:
         if not self.mic.is_open:
             time.sleep(min(timeout or 0.1, 0.1))
             raise queue.Empty
-        return self.mic.read(timeout=timeout)
+        arrived, block = self.mic.read(timeout=timeout)
+        if self.bandwidth is not None:
+            self.bandwidth.feed(block)  # narrowband check on the raw mic audio
+        return arrived, block
 
     # -- watching ----------------------------------------------------------------------------------
     def _monitor(self) -> None:

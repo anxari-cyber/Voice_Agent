@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     # raw mic below this level during playback, after this much of Nexa's voice
     half_duplex_db: float = -75.0
     half_duplex_after_s: float = 3.0
+    # Narrowband check (voice/bandwidth.py): share of the speech energy above the cutoff.
+    # Measured 2026-10-05: AirPods hands-free 0.000% above 4 kHz; wideband mics have a few %.
+    bandwidth_cutoff_hz: float = 4000.0
+    bandwidth_narrowband_share: float = 0.001  # below this share = phone-call (8 kHz) audio
+    bandwidth_min_level_db: float = -45.0  # frames quieter than this are not speech
+    bandwidth_measure_s: float = 2.0  # seconds of loud audio before deciding (live)
 
     # LLM (Voice Brain), served locally by Ollama.
     llm_url: str = "http://127.0.0.1:11434"

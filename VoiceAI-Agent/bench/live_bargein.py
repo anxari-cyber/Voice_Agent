@@ -229,6 +229,9 @@ def main() -> None:
         report["mic"], report["speaker"] = mic, speaker
         report["aec_delay_ms"] = canceller.delay_ms
         report["half_duplex_mic"] = canceller.half_duplex  # the headset muted its mic while Nexa spoke
+        from voice.bandwidth import measure
+
+        report["bandwidth"] = measure(audio, engine.settings).as_dict()  # narrowband (8 kHz) mic?
         (folder / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
         print(f"Spoke over Nexa {report['spoke_over_nexa']}x, caught {report['caught']}, "
               f"missed {len(report['missed'])}, self-interruptions {len(report['self_interruptions'])}.")

@@ -55,12 +55,20 @@ def record_one(mic: MicStream, vad: SileroVAD) -> tuple[np.ndarray, int] | None:
     seen = origin = 0
     speech_end = None
     deadline = time.perf_counter() + 10
+    shown = 0.0
+    loudest = 0.0
     while True:
         try:
             _, block = mic.read(timeout=0.2)
         except queue.Empty:
             continue
         seen += len(block)
+        loudest = max(loudest * 0.9, float(np.abs(block).max()) if block.size else 0.0)
+        if time.perf_counter() - shown > 0.1:  # live feedback: is the mic hearing you?
+            shown = time.perf_counter()
+            bar = "#" * min(30, int(loudest * 100))
+            state = "recording" if chunks else f"listening, speak now ({max(0, deadline - shown):.0f} s)"
+            print(f"\r   {state:<32} level |{bar:<30}|", end="", flush=True)
         events = vad.process(block)
         if chunks:
             chunks.append(block)
@@ -75,12 +83,15 @@ def record_one(mic: MicStream, vad: SileroVAD) -> tuple[np.ndarray, int] | None:
             elif event.kind == "speech_end" and chunks:
                 speech_end = event.sample - origin
         if not chunks and time.perf_counter() > deadline:
+            print()
             return None
         if chunks:
             length = sum(len(c) for c in chunks)
             if speech_end is not None and length - speech_end >= SAMPLE_RATE * JOIN_WINDOW_MS // 1000:
+                print()
                 return np.concatenate(chunks), speech_end
             if length >= SAMPLE_RATE * MAX_SECONDS:
+                print()
                 return np.concatenate(chunks), length
 
 
@@ -98,7 +109,7 @@ def load_prompts(path: Path, categories: list[str]) -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--label", required=True, help="e.g. wired or airpods (the folder name)")
+    parser.add_argument("--label", default="", help="folder name (default: the microphone's name, e.g. ronin-rap)")
     parser.add_argument("--start", type=int, default=1, help="command number to start at")
     parser.add_argument("--no-check", action="store_true", help="don't transcribe each take")
     parser.add_argument("--prompts", default="bench/data/record_prompts.txt", help="sentences to read, one per line")
@@ -106,9 +117,6 @@ def main() -> None:
     args = parser.parse_args()
     COMMANDS = load_prompts(Path(args.prompts), args.questions)
     settings = load_settings()
-    folder = Path("bench/data/commands") / args.label
-    folder.mkdir(parents=True, exist_ok=True)
-    manifest = folder / "manifest.jsonl"
 
     stt = None
     if not args.no_check:
@@ -120,13 +128,20 @@ def main() -> None:
     mic = MicStream(device=settings.mic_device)
     vad = SileroVAD()
     mic.start()
+    if not args.label:  # the folder is named after the mic: "Headset (RONiN RAP)" -> "ronin-rap"
+        name = mic.device.name.splitlines()[0]
+        inner = name[name.find("(") + 1 : name.rfind(")")] if "(" in name else name
+        args.label = "-".join(inner.lower().replace("-", " ").split()) or "mic"
+    folder = Path("bench/data/commands") / args.label
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = folder / "manifest.jsonl"
     print(f"\nMic: {mic.device.name} ({mic.device.host_api}). Saving to {folder}\n"
           "Speak normally, as you would talk to the agent. Ctrl+C stops (continue later with --start).\n")
     try:
         index = args.start
         while index <= len(COMMANDS):
             text = COMMANDS[index - 1]
-            input(f"[{index:2d}/{len(COMMANDS)}] Press Enter, then say:  {text}")
+            input(f"[{index:2d}/{len(COMMANDS)}] {text}\n   Press Enter, then say it.")
             result = record_one(mic, vad)
             if result is None:
                 print("   No speech heard in 10 s. Try again.")

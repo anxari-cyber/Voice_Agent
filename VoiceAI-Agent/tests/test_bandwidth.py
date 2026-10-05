@@ -50,12 +50,14 @@ def test_meter_is_in_db_so_normal_speech_fills_the_bar() -> None:
 
 
 def test_bakeoff_refuses_apply_without_a_real_comparison() -> None:
-    real = {"real": True}
     assert is_real({"mic": "Headset (AirPods Pro)", "host_api": "Windows WASAPI"})
     assert not is_real({"mic": "Kokoro TTS (af_heart)", "host_api": "none"})
     assert not is_real({"text": "entity set without a mic"})
     best = {"name": "a"}
-    assert "synthetic" in apply_refusal([real, {"real": False}], [best, best], best)
-    assert "only 1" in apply_refusal([real], [best], best)
-    assert apply_refusal([real], [best, best], None)
-    assert apply_refusal([real], [best, best], best) == ""
+    real = {"real": True, "band": "wideband"}
+    narrow = {"real": True, "band": "narrowband"}
+    assert "synthetic" in apply_refusal([real, {"real": False, "band": "wideband"}], [best, best], best, 1)
+    assert "wideband" in apply_refusal([narrow] * 13, [best, best], best, 10)  # AirPods-only: refused
+    assert "only 1" in apply_refusal([real], [best], best, 1)
+    assert apply_refusal([real], [best, best], None, 1)
+    assert apply_refusal([real] * 10, [best, best], best, 10) == ""

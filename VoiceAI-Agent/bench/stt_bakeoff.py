@@ -117,25 +117,28 @@ def ensure_downloaded(candidate: dict, models_dir: Path) -> None:
 
 
 def evaluate(candidate: dict, data: list[dict], models_dir: Path) -> dict:
-    from voice.stt import ParakeetSTT, join_words
+    from voice.stt import NoTimestamps, ParakeetSTT, join_words
 
     started = time.perf_counter()
     ensure_downloaded(candidate, models_dir)
     engine = ParakeetSTT(models_dir / candidate["dir"], model=candidate["model"],
-                         quantization=candidate.get("quantization", ""))
+                         quantization=candidate.get("quantization", ""),
+                         recognize_options=candidate.get("recognize_options"))
     load_s = time.perf_counter() - started
     groups: dict[str, dict] = {}
     times, samples = [], []
     timestamps = True
+    empty = 0  # takes it returned no text for (a broken model / wrong language shows up here)
     for record in data:
         t0 = time.perf_counter()
         try:
             words = [(w.text, w.low) for w in engine.transcribe_words(record["audio"])]
-        except Exception:  # noqa: BLE001 - a model without timestamps: text only, no streaming
+        except NoTimestamps:  # text only (e.g. Whisper): compare it, but it can't stream live
             timestamps = False
             words = [(w, 0.0) for w in engine.transcribe(record["audio"]).split()]
         times.append((time.perf_counter() - t0) * 1000)
         text = join_words([w for w, _ in words])
+        empty += not text.strip()
         wer = word_errors(record["text"], text)
         group = groups.setdefault(record["band"], {"errors": 0, "words": 0, "takes": 0, "outcomes": []})
         group["errors"] += wer.errors
@@ -147,14 +150,17 @@ def evaluate(candidate: dict, data: list[dict], models_dir: Path) -> dict:
     errors = sum(g["errors"] for g in groups.values())
     words_total = sum(g["words"] for g in groups.values())
     by_band = {band: {"takes": g["takes"], "wer": round(g["errors"] / max(1, g["words"]), 4),
-                      "confidence": thresholds(g["outcomes"])} for band, g in groups.items()}
+                      # a text-only model gives no word confidences: nothing to calibrate
+                      "confidence": thresholds(g["outcomes"]) if timestamps else None}
+               for band, g in groups.items()}
     return {"name": candidate["name"], "model": candidate["model"], "dir": candidate["dir"],
             "quantization": candidate.get("quantization", ""), "load_s": round(load_s, 1),
             "wer": round(errors / max(1, words_total), 4), "by_band": by_band,
             "decode_ms_p50": round(float(np.percentile(times, 50))),
             "decode_ms_p95": round(float(np.percentile(times, 95))), "timestamps": timestamps,
+            "empty_takes": empty, "live_usable": timestamps,  # live streaming needs word timestamps
             # limits for A5 / vocabulary: wideband takes only (None when there are none)
-            "confidence": by_band.get("wideband", {}).get("confidence"), "mistakes": samples}
+            "confidence": (by_band.get("wideband") or {}).get("confidence"), "mistakes": samples}
 
 
 def apply(best: dict) -> list[str]:
@@ -171,10 +177,14 @@ def apply(best: dict) -> list[str]:
     return [f"{k}={v}" for k, v in values.items()]
 
 
-def apply_refusal(data: list[dict], results: list[dict], best: dict | None) -> str:
+def apply_refusal(data: list[dict], results: list[dict], best: dict | None, min_wideband: int) -> str:
     """Why --apply must not write anything, or "" when it is safe."""
     if any(not r["real"] for r in data):
         return "synthetic recordings are included (use only folders recorded with bench.record_commands)"
+    wideband = sum(r["band"] == "wideband" for r in data)
+    if wideband < min_wideband:
+        return (f"only {wideband} wideband take(s), need {min_wideband}: phone-call quality (8 kHz) audio "
+                "can't choose a model. Record with a wired/USB mic")
     if len(results) < 2:
         return f"only {len(results)} candidate(s) ran: that is not a comparison (need at least 2)"
     if best is None:
@@ -211,7 +221,8 @@ def main() -> None:
         groups = " | ".join(f"{band} WER {g['wer']:.1%} ({g['takes']})" for band, g in result["by_band"].items())
         c = result["confidence"] or {}
         print(f"    {groups} | decode p50 {result['decode_ms_p50']} p95 {result['decode_ms_p95']} ms"
-              f" | timestamps {result['timestamps']} | wideband limits: repeat {c.get('repeat_word_logprob')},"
+              f" | {'timestamps' if result['timestamps'] else 'TEXT ONLY (no timestamps: not usable live)'}"
+              f" | empty {result['empty_takes']}/{len(data)} | wideband limits: repeat {c.get('repeat_word_logprob')},"
               f" vocabulary {c.get('vocabulary_unsure_logprob')}", flush=True)
     usable = [r for r in results if r["timestamps"] and r["decode_ms_p95"] <= settings.stt_max_decode_ms]
     best = min(usable, key=lambda r: (r["wer"], r["decode_ms_p95"])) if usable else None
@@ -225,7 +236,7 @@ def main() -> None:
     for entry in folder_bands.values():
         shares = entry.pop("high_share")
         entry["high_share_median"] = round(float(np.median(shares)), 5) if shares else None
-    refusal = apply_refusal(data, results, best)
+    refusal = apply_refusal(data, results, best, settings.stt_bakeoff_min_wideband)
     report = {"recordings": len(data), "bands": bands, "bandwidth_by_folder": folder_bands,
               "bandwidth_rule": {"cutoff_hz": settings.bandwidth_cutoff_hz,
                                  "narrowband_share": settings.bandwidth_narrowband_share},

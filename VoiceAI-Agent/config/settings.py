@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     stt_quantization: str = "int8"  # "" = full precision
     stt_candidates_file: Path = Path("config/stt_candidates.json")  # models the bake-off compares
     stt_max_decode_ms: float = 300.0  # bake-off: a model is only chosen if its p95 decode is faster
+    # bake-off --apply needs this many wideband takes: phone-call (8 kHz) audio can't choose a model
+    # (2026-10-05: on 13 AirPods takes every model failed, 76-100% WER)
+    stt_bakeoff_min_wideband: int = 10
     stt_model: str = "small.en"  # used by the whisper engine
     stt_device: str = "auto"
     stt_compute_type: str = "auto"

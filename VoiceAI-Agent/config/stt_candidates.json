@@ -35,7 +35,10 @@
    "dir": "whisper-base",
    "quantization": "",
    "enabled": true,
-   "why": "Narrowband-robust comparison: Whisper was trained on a wide mix of audio incl. phone calls. MIT licence (free, commercial use OK). No word timestamps in onnx-asr, so it can be compared but not used for live streaming."
+   "why": "Narrowband-robust comparison: Whisper was trained on a wide mix of audio incl. phone calls. MIT licence (free, commercial use OK). Text only in onnx-asr (no word timestamps): compared, never chosen for live streaming. Language fixed to English: auto-detect turned narrowband speech into other-language text.",
+   "recognize_options": {
+    "language": "en"
+   }
   }
  ]
 }

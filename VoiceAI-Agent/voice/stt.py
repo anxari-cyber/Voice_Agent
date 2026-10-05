@@ -97,9 +97,11 @@ class ParakeetSTT:
         providers: list[str] | None = None,
         threads: int = 0,
         model: str = "nemo-parakeet-tdt-0.6b-v2",
+        recognize_options: dict | None = None,
     ) -> None:
         """Any onnx-asr model (`model`, settings.stt_onnx_model), downloaded into `model_dir` if
-        it isn't there. `threads`: CPU threads for this instance (0 = onnxruntime default)."""
+        it isn't there. `threads`: CPU threads for this instance (0 = onnxruntime default).
+        `recognize_options`: passed to every decode (e.g. {"language": "en"} for Whisper)."""
         import onnx_asr
         import onnxruntime as ort
 
@@ -123,6 +125,7 @@ class ParakeetSTT:
             sess_options=options,
         )
         self._timed = self.model.with_timestamps()
+        self.options = dict(recognize_options or {})
         self.providers = providers
         self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))  # warm-up: first run is slow
 
@@ -130,15 +133,22 @@ class ParakeetSTT:
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         if audio.size < SAMPLE_RATE * MIN_DECODE_S:
             return ""
-        return self.model.recognize(audio, sample_rate=SAMPLE_RATE).strip()
+        return self.model.recognize(audio, sample_rate=SAMPLE_RATE, **self.options).strip()
 
     def transcribe_words(self, audio: np.ndarray) -> list[Word]:
         """Words with start times (seconds from the start of `audio`)."""
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         if audio.size < SAMPLE_RATE * MIN_DECODE_S:
             return []
-        result = self._timed.recognize(audio, sample_rate=SAMPLE_RATE)
+        result = self._timed.recognize(audio, sample_rate=SAMPLE_RATE, **self.options)
+        if result.text.strip() and not result.tokens:
+            # e.g. Whisper in onnx-asr: text but no tokens / times. Not usable for streaming.
+            raise NoTimestamps(f"{self.model.__class__.__name__} gives text without word timestamps")
         return words_from_tokens(result.tokens or [], result.timestamps or [], getattr(result, "logprobs", None))
+
+
+class NoTimestamps(RuntimeError):
+    """The model transcribes but gives no word timestamps (streaming needs them)."""
 
 
 def words_from_tokens(tokens: list[str], timestamps: list[float],

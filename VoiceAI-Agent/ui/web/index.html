@@ -17,6 +17,7 @@
       <h1>Nexa</h1>
       <p class="muted">Your private voice assistant. Everything runs on this PC.</p>
       <ul id="steps" class="steps"></ul>
+      <button id="skip-checks" class="text-btn hidden" title="Start without waiting for this check">Skip</button>
       <div id="load-error" class="error-card hidden">
         <strong>Nexa couldn't start</strong>
         <p id="load-error-text"></p>
@@ -92,6 +93,20 @@
     </footer>
 
     <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="enroll" class="enroll hidden" role="dialog" aria-labelledby="enroll-title" aria-live="polite">
+    <div class="enroll-card">
+      <h2 id="enroll-title">Record my voice</h2>
+      <p class="muted small">Read each sentence aloud in your normal voice. Nexa will then answer only you.</p>
+      <p id="enroll-sentence" class="enroll-sentence"></p>
+      <div class="meter enroll-meter"><span id="enroll-bar"></span></div>
+      <p id="enroll-heard" class="muted small"></p>
+      <p id="enroll-note" class="small"></p>
+      <div class="enroll-actions">
+        <button id="enroll-cancel" class="text-btn">Cancel</button>
+        <button id="enroll-close" class="text-btn hidden">Close</button>
+      </div>
+    </div>
+  </div>
   </div>
 
   <!-- Settings drawer -->
@@ -123,6 +138,14 @@
     <div class="field">
       <label class="toggle"><span>Listen test</span><input id="listen-test" type="checkbox"></label>
       <p class="hint">Nexa doesn't answer: it only shows what speech recognition heard (unsure words marked) and saves audio + text in logs/listen.</p>
+    </div>
+    <div class="field" id="voice-id-field">
+      <label class="toggle"><span>Only my voice</span><input id="voice-id" type="checkbox"></label>
+      <p class="hint" id="voice-id-status">Nexa ignores other people talking near you.</p>
+      <div class="row-btns">
+        <button id="enroll-btn" class="text-btn">Record my voice</button>
+        <button id="forget-voice" class="text-btn">Forget my voice</button>
+      </div>
     </div>
     <div class="field">
       <label for="vocabulary">Words Nexa should know</label>

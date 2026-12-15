@@ -36,6 +36,7 @@ class Engine:
     tts: object
     latency: object
     startup_s: float
+    voice_id: object = None  # voice.speaker_id.VoiceID (None: off or the model is missing)
 
     def close(self) -> None:
         self.orchestrator.close()
@@ -82,12 +83,25 @@ def build_engine(
     # Devices are chosen automatically (the Windows default, probed before use) and watched for
     # hot-plug. With no mic yet, the agent still starts and picks one up when it's connected.
     progress("devices", "active", "")
+    mic_override, phone_watchdog = settings.mic_device, None
+    if settings.phone_mic:  # phone as mic: only the virtual cable, never the earbuds' mic
+        mic_override = settings.phone_mic_device
+        from app.startup_check import PhoneMicApp, PhoneMicWatchdog
+
+        phone_app = PhoneMicApp(settings.phone_mic_app)
+        try:  # the PC app listens for the phone while the models load
+            if phone_app.ensure() == "missing":
+                log(f"[audio] The AndroidMic PC app was not found: {settings.phone_mic_app}")
+        except OSError as error:
+            log(f"[audio] Could not start the AndroidMic PC app: {error}")
+        phone_watchdog = PhoneMicWatchdog(phone_app, log)
     mic = MicStream()
     player = Player(sample_rate=24_000)
-    audio = AudioManager(mic, player, mic_override=settings.mic_device,
+    audio = AudioManager(mic, player, mic_override=mic_override,
                          bluetooth=settings.bluetooth_enumerators, handsfree=settings.bluetooth_handsfree_enumerators,
                          prefer_non_bluetooth_mic=settings.prefer_non_bluetooth_mic,
-                         speaker_override=settings.speaker_device, log=log)
+                         speaker_override=settings.speaker_device, log=log,
+                         mic_only_override=settings.phone_mic)
     audio.start(monitor=False)
     progress("devices", "done", mic.device.label if mic.is_open else "waiting for a microphone")
     source, canceller = audio, None
@@ -149,6 +163,16 @@ def build_engine(
 
     utterances = UtteranceLog(settings.latency_log.parent / "utterances", enabled=settings.save_utterances)
     listen_log = UtteranceLog(Path(settings.listen_dir) / time.strftime("%Y%m%d-%H%M%S"), keep=10**9, enabled=False)
+    voice_id = None
+    if settings.voice_id:  # "only my voice": other people's speech is ignored once you enrolled
+        if settings.voice_id_model.is_file():
+            from voice.speaker_id import SpeakerEmbedder, VoiceID
+
+            voice_id = VoiceID(SpeakerEmbedder(settings.voice_id_model), settings.voice_id_profile,
+                               settings.voice_id_threshold, settings.voice_id_short_s,
+                               settings.voice_id_short_threshold)
+        else:
+            log(f"Voice ID is off: model missing ({settings.voice_id_model}). Run: python -m bench.download_models")
     turn_detector = None
     if settings.smart_turn:
         from voice.turn_detector import SmartTurn
@@ -163,7 +187,7 @@ def build_engine(
                              entity_wait_ms=settings.entity_wait_ms, entity_max_ms=settings.entity_max_ms,
                              bargein=bargein, vocabulary=vocabulary, listen_log=listen_log,
                              unsure_rule=(settings.repeat_word_logprob, settings.repeat_min_words,
-                                          settings.repeat_min_fraction))
+                                          settings.repeat_min_fraction), voice_id=voice_id)
 
     from voice.bandwidth import NARROWBAND_WARNING, BandwidthMonitor
 
@@ -187,5 +211,7 @@ def build_engine(
                                 repeat_max_in_row=settings.repeat_max_in_row)
     orchestrator.vocabulary, orchestrator.builder_hint = vocabulary, settings.vocabulary_in_prompt
     audio.start_monitor()
+    if phone_watchdog is not None:  # the phone dropped off while talking: be ready for it again
+        phone_watchdog.start()
     return Engine(settings, orchestrator, frontend, audio, mic, player, tts, latency,
-                  time.perf_counter() - started)
+                  time.perf_counter() - started, voice_id)

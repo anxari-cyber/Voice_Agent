@@ -2,7 +2,10 @@
 
 **Nexa** is a private, low-latency voice assistant for Windows. Everything runs on your own PC
 with open-source models: no cloud APIs and no API keys, and it works offline after setup.
-Interrupting it by talking is planned (roadmap Step 2.2); until then, use the **Stop** button.
+You can interrupt it by talking, or with the **Stop** button.
+
+**New here? Start with the [main README](../README.md)**: what Nexa is, how it works, the
+whole stack and how to install it. This file is the detailed reference.
 
 - **Plan:** [../plan_v3_roadmap.md](../plan_v3_roadmap.md)
 - **Measured results so far:** [../implementation.md](../implementation.md)
@@ -28,7 +31,7 @@ The console version is still available: `.\talk` (or `voiceai run`).
 ## How it works
 
 ```
-Mic → Silero VAD → Parakeet STT (live) → join window → Qwen3-4B via Ollama (streaming)
+Mic → echo canceller → Silero VAD → Parakeet STT (live) → Smart Turn + Voice ID → Qwen3-4B via Ollama (streaming)
                                                               ↓
             Speaker ← Kokoro TTS (per clause) ← clause chunker
 ```
@@ -39,7 +42,9 @@ Mic → Silero VAD → Parakeet STT (live) → join window → Qwen3-4B via Olla
 | Speech-to-text | NVIDIA Parakeet TDT 0.6B v2 (int8 ONNX) | CPU | 65–130 ms per utterance |
 | LLM ("Voice Brain") | Qwen3-4B-Instruct-2507 Q4_K_M via Ollama | GPU | 120 tokens/s |
 | Text-to-speech | Kokoro-82M (PyTorch) | GPU | 56–72 ms per clause |
-| Turn detection | Smart Turn v3.2 (ONNX) | CPU | (roadmap Step 2.1) |
+| Turn detection | Smart Turn v3.2 (ONNX) | CPU | a few ms per pause |
+| Voice ID | 3D-Speaker CAM++ (ONNX) | CPU | ≈ 40 ms per sentence |
+| Echo cancellation | WebRTC AEC3 (LiveKit APM) | CPU | 10 ms frames |
 
 Tested on an RTX 5050 8 GB (Blackwell), a Ryzen 5 7500F, 32 GB RAM and Windows 11.
 
@@ -101,24 +106,64 @@ Useful ones:
 quality, which causes wrong words. Headphones also stop the agent from hearing, and
 interrupting, its own voice.
 
+### Your phone as the microphone (Bluetooth earbuds for listening)
+
+Earbud mics are too muffled for speech recognition (measured 2026-12-15: every recogniser
+misheard them). An Android phone's mic is much clearer, and the earbuds stay in stereo mode.
+
+1. On the PC: install [VB-CABLE](https://vb-audio.com/Cable/) (a virtual microphone) and the
+   [AndroidMic](https://github.com/teamclouday/AndroidMic/releases) PC app. Install the
+   AndroidMic app on the phone (same release page).
+2. In the AndroidMic PC app: audio device **CABLE Input (VB-Audio Virtual Cable)**, connection
+   **WIFI / LAN (TCP)**, and turn on auto-connect. Phone and PC on the same network.
+3. In `.env`: `VOICEAI_PHONE_MIC=true`. Nexa then listens only to "CABLE Output" (never to the
+   earbuds' mic) and starts the AndroidMic PC app itself.
+
+Every start, after the models load, Nexa checks (`VOICEAI_STARTUP_CHECK`, on by default):
+**Phone microphone** (shows the address to type into the phone app until the phone streams),
+**Earbuds** (makes them the speaker if VB-CABLE took over, and says a test line in them) and
+**Say something** (shows what it heard). Then it answers normally. **Skip** starts without waiting.
+
+### Only my voice (Voice ID)
+
+Noise suppression removes noise, not voices, so someone talking behind you could start or
+interrupt a turn. With Voice ID, Nexa compares each sentence with your recorded voice and
+ignores other people (a toast says *Ignored … (not your voice)*). Speech during an answer
+still pauses Nexa while it listens: if it is you, Nexa stops and answers you; if it is someone
+else (or Nexa's own voice leaking into the mic), it continues the answer where it paused.
+
+- **Record my voice**: on the first start (step *Your voice*) or in Settings. Read the five
+  sentences shown (about 30 seconds). Record it with the mic you normally use.
+- The profile is `config/voice_profile.json`: a list of numbers describing your voice, kept on
+  this PC and out of git. **Forget my voice** in Settings deletes it; the *Only my voice* switch
+  turns the check off.
+- It runs on the CPU in about 40 ms, during the pause after you speak, so answers are not slower.
+- Every turn logs its score (`voice` in `logs/latency.jsonl`, and in saved utterances). If Nexa
+  ignores you, lower `VOICEAI_VOICE_ID_THRESHOLD` (default 0.25); if it still answers others,
+  raise it. Turns under 1 s ("Stop.") use `VOICEAI_VOICE_ID_SHORT_THRESHOLD` (0.25; measured
+live: you 0.30 and up, voices behind you 0.23 and below).
+- Model: 3D-Speaker CAM++ (Apache-2.0), downloaded by `python -m bench.download_models`.
+
 ## Talk to the agent
 
 From the `Voice_agent` folder (one level up), run:
 
 ```powershell
-.	alk
+.\talk
 ```
 
 Or double-click `talk.cmd`. The first start takes a while: it loads the models and warms them up.
 When it says **Ready**, just speak. The agent answers out loud, and after each answer it listens
 again. Press **Ctrl+C** to quit.
 
-- Pause for about 0.7 s when you've finished. That is how it knows your turn is over.
-- It can't interrupt-and-stop yet (roadmap Step 2.2): while it talks, it doesn't listen.
+- Pause briefly when you've finished (0.5 s for a complete sentence; Smart Turn waits longer
+  when the sentence sounds unfinished).
+- Talk while it speaks to interrupt it: it pauses, listens, then stops for a real question or
+  continues after "okay", its own echo, or someone else's voice.
 - **Devices are automatic.** The agent uses the Windows default mic and speaker (Settings →
   System → Sound), checks that audio really flows, and switches by itself when you connect or
   disconnect a headset (wired, USB or Bluetooth). To see what it would pick, run
-  `.venv\Scriptsoiceai --list-devices`. Forcing a device (`VOICEAI_MIC_DEVICE`,
+  `.venv\Scripts\voiceai --list-devices`. Forcing a device (`VOICEAI_MIC_DEVICE`,
   `VOICEAI_SPEAKER_DEVICE` in `.env`) is optional.
 
 ## Tools

@@ -21,3 +21,5 @@ bench/data/bargein/clips/
 bench/data/bargein/set.json
 # Personal vocabulary (your names; the auto part is rebuilt from knowledge/ at startup)
 config/vocabulary.json
+# Your voice profile for Voice ID (biometric, stays on this PC)
+config/voice_profile.json

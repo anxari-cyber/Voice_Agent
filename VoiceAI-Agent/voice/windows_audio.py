@@ -61,6 +61,7 @@ class Endpoint:
     direction: str  # "input" | "output"
     enumerator: str  # driver that created it
     physical: str  # container id, else the physical device's name: same for a headset's mic + speaker
+    id: str = ""  # Windows endpoint id ("{0.0.0.00000000}.{guid}"), for set_default_device
 
 
 def endpoints() -> list[Endpoint]:
@@ -82,7 +83,23 @@ def endpoints() -> list[Endpoint]:
                 direction = "input" if device.id.startswith("{0.0.1.") else "output"
                 physical = props.get(PKEY_CONTAINER) or props.get(PKEY_PHYSICAL_NAME) or device.FriendlyName
                 found.append(Endpoint(device.FriendlyName, direction, str(props.get(PKEY_ENUMERATOR) or ""),
-                                      str(physical)))
+                                      str(physical), device.id))
             return found
     except Exception:  # noqa: BLE001 - COM error: behave as if nothing is known
         return []
+
+
+def set_default_device(endpoint_id: str) -> bool:
+    """Make an endpoint the Windows default for every role (console, multimedia, communications),
+    as the Sound settings page does. False if Windows refused or this isn't Windows."""
+    if not endpoint_id or not _com_ready():
+        return False
+    try:
+        from pycaw.constants import ERole
+        from pycaw.utils import AudioUtilities
+
+        AudioUtilities.SetDefaultDevice(endpoint_id, roles=[ERole.eConsole, ERole.eMultimedia,
+                                                            ERole.eCommunications])
+        return True
+    except Exception:  # noqa: BLE001 - COM error / unknown id: the caller says what to do by hand
+        return False

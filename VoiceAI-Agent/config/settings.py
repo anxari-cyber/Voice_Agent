@@ -24,6 +24,16 @@ class Settings(BaseSettings):
     # With Bluetooth earbuds as speaker, use a non-Bluetooth mic if one works: the earbuds stay
     # in high-quality stereo mode, there is no echo, and you can interrupt (full duplex).
     prefer_non_bluetooth_mic: bool = True
+    # Phone as the microphone (Bluetooth earbuds' mics are phone-call quality: measured
+    # 2026-12-15, every recogniser misheard them). The AndroidMic PC app plays the phone's mic
+    # into VB-CABLE; Nexa listens to the cable's recording side ONLY (never falls back to the
+    # earbuds' mic, which would switch them to call mode) and starts the PC app if needed.
+    phone_mic: bool = False
+    phone_mic_device: str = "CABLE Output"  # the virtual cable's recording side
+    phone_mic_app: Path = Path(r"C:\Program Files\AndroidMic\android-mic.exe")
+    # Desktop app: before the first answer, check the phone mic is streaming (phone_mic), the
+    # earbuds are the speaker, and you can be heard ("Say something").
+    startup_check: bool = True
     # "The headset mutes its mic while Nexa speaks" (measured: AirPods, 2026-10-03, ~-90 dBFS):
     # raw mic below this level during playback, after this much of Nexa's voice
     half_duplex_db: float = -75.0
@@ -106,6 +116,15 @@ class Settings(BaseSettings):
     repeat_min_fraction: float = 0.3  # ... and at least this share of the turn
     repeat_max_in_row: int = 1  # never ask more often than this in a row
 
+    # Voice ID ("only my voice", voice/speaker_id.py): with a voice profile, turns spoken by
+    # someone else are ignored and don't interrupt Nexa. Enrol in the app (startup / Settings).
+    voice_id: bool = True
+    voice_id_model: Path = Path("models/speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
+    voice_id_profile: Path = Path("config/voice_profile.json")  # your voice (git-ignored)
+    voice_id_threshold: float = 0.25  # cosine similarity needed (offline: you >= 0.22, others <= 0.19)
+    voice_id_short_s: float = 1.0  # turns with less speech than this ("Stop.") ...
+    voice_id_short_threshold: float = 0.25  # ... need this much (live 2026-12-15: you >= 0.30, others <= 0.23)
+
     # Listen test: only show (and save) what speech recognition heard, no answers.
     listen_dir: Path = Path("logs/listen")
 
@@ -114,7 +133,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=PROJECT_DIR / ".env", env_prefix="VOICEAI_", extra="ignore")
 
     @field_validator("models_dir", "system_prompt_file", "latency_log", "vocabulary_file", "listen_dir",
-                     "stt_candidates_file")
+                     "stt_candidates_file", "voice_id_model", "voice_id_profile")
     @classmethod
     def _relative_to_project(cls, value: Path) -> Path:
         value = Path(value)

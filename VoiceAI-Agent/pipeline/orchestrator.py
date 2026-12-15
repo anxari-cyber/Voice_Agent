@@ -95,6 +95,7 @@ class _Pending:
     why: str = ""
     words: list = field(default_factory=list)  # (word, log-probability) of the final transcript
     unsure: tuple[str, ...] = ()
+    voice: object = None  # Voice ID verdict (voice.speaker_id.VoiceCheck) or None
 
 
 class AudioFrontEnd:
@@ -105,7 +106,8 @@ class AudioFrontEnd:
                  min_speech_ms: int = 350, on_ignored: Callable[[str, str], None] | None = None,
                  utterance_log=None, turn_detector=None, max_wait_ms: int = 1600,
                  entity_wait_ms: int = 1200, entity_max_ms: int = 1800, bargein: bool = False,
-                 vocabulary=None, unsure_rule: tuple[float, int, float] | None = None, listen_log=None):
+                 vocabulary=None, unsure_rule: tuple[float, int, float] | None = None, listen_log=None,
+                 voice_id=None):
         self.source = source
         self.vad = vad
         self.stt = stt
@@ -126,6 +128,9 @@ class AudioFrontEnd:
         self.vocabulary = vocabulary  # pipeline.vocabulary.Vocabulary or None
         self.unsure_rule = unsure_rule  # (word log-probability, min words, min share) for A5, or None
         self.listen_log = listen_log  # listen test: every committed turn saved (audio + text)
+        self.voice_id = voice_id  # voice.speaker_id.VoiceID: ignore other people's speech, or None
+        self.voice_id_paused = False  # while enrolling: everyone passes
+        self.audio_tap: Callable[[np.ndarray, str], None] | None = None  # (speech audio, text) per turn
         self.speech_end_sample = 0  # where the last speech ended inside the utterance audio
         # While the agent answers, the VAD opens a segment faster (1 window instead of 2, and
         # threshold 0.4 between Nexa's words: ~35 ms sooner, measured 2026-10-03), so the speaker
@@ -174,9 +179,23 @@ class AudioFrontEnd:
         if log is not None and log.enabled:
             try:
                 log.save(self.stt.audio(), pending.text, speech_s=round(pending.speech_s, 2),
-                         ignored=reason or "", mode=self.stt.last_final.get("mode", ""))
+                         ignored=reason or "", mode=self.stt.last_final.get("mode", ""),
+                         voice=None if pending.voice is None else pending.voice.score)
             except OSError:
                 pass  # diagnostics must never break listening
+
+    def voice_check(self, audio: np.ndarray | None = None):
+        """Voice ID verdict for `audio` (default: the utterance so far), or None (off / not
+        enrolled / paused). Never raises: a failing check lets the turn through."""
+        voice_id = self.voice_id
+        if voice_id is None or self.voice_id_paused or not voice_id.enrolled:
+            return None
+        try:
+            if audio is None:
+                audio = self.stt.audio() if self.stt.active else None
+            return voice_id.check(audio) if audio is not None and len(audio) else None
+        except Exception:  # noqa: BLE001 - Voice ID must never stop Nexa from listening
+            return None
 
     def _wait_for(self, pending: _Pending) -> float:
         """Silence needed before this turn commits. Entity mode overrides Smart Turn."""
@@ -280,11 +299,14 @@ class AudioFrontEnd:
                         text = join_words([w for w, _ in words])
                     pending = _Pending(text, happened, ready, speech_s, words=words,
                                        unsure=unsure_words(words, self.unsure_rule))
+                    speculate = ignore_reason(text, speech_s, self.min_speech_s) is None
+                    if speculate:  # someone else talking? (~40 ms, inside the join wait)
+                        pending.voice = self.voice_check(self.stt.audio()[: max(0, self.speech_end_sample)])
+                        speculate = pending.voice is None or pending.voice.ok
                     self._mark("speech_end", at=happened)
                     self._mark("stt_final", at=ready, mode=info.get("mode"))
                     self.emit(SpeechEnd(happened))
-                    self.emit(FinalText(text, ready, info.get("ms", 0.0), info.get("mode", "")))
-                    speculate = ignore_reason(text, speech_s, self.min_speech_s) is None
+                    self.emit(FinalText(text, ready, info.get("ms", 0.0), info.get("mode", ""), pending.voice))
                     probability, why = None, ""
                     if speculate:
                         smart = None
@@ -304,7 +326,9 @@ class AudioFrontEnd:
                     pending.why = why
                     pending.speculated = speculate
                     self._mark("turn_soft_end", complete=pending.complete, why=why,
-                               probability=None if probability is None else round(probability, 3))
+                               probability=None if probability is None else round(probability, 3),
+                               **({"voice": pending.voice.score, "voice_ok": pending.voice.ok}
+                                  if pending.voice is not None else {}))
                     self.emit(SoftEnd(text, happened, ready, speculate, pending.complete, probability,
                                       unsure=pending.unsure))
 
@@ -315,6 +339,8 @@ class AudioFrontEnd:
             wait = self._wait_for(pending) if pending else self.join_window
             if pending and arrived - pending.speech_end >= wait:
                 reason = ignore_reason(pending.text, pending.speech_s, self.min_speech_s)
+                if reason is None and pending.voice is not None and not pending.voice.ok:
+                    reason = pending.voice.describe()  # someone else: don't answer, keep listening
                 self._save_utterance(pending, reason)
                 if reason:  # noise / a filler sound: don't answer, keep listening
                     self.ignored += 1
@@ -332,7 +358,14 @@ class AudioFrontEnd:
                 if self.listen_log is not None and self.listen_log.enabled:
                     self.listen_log.save(self.stt.audio(), pending.text, words=pending.words,
                                          unsure=list(pending.unsure), why=pending.why,
-                                         speech_end_sample=int(self.speech_end_sample))
+                                         speech_end_sample=int(self.speech_end_sample),
+                                         voice=None if pending.voice is None else pending.voice.score)
+                tap = self.audio_tap
+                if tap is not None:  # Voice ID enrolment collects your sentences
+                    try:
+                        tap(self.stt.audio()[: max(0, int(self.speech_end_sample))], pending.text)
+                    except Exception:  # noqa: BLE001, S110 - never stop listening for a listener
+                        pass
                 self.emit(TurnCommit(pending.text, pending.speech_end, pending.final_ready, now,
                                      reason=pending.why, unsure=pending.unsure))
                 pending, gap = None, []
@@ -632,6 +665,9 @@ class Orchestrator:
         elif isinstance(event, SpeechEnd):
             barge["ended"] = event.at
         elif isinstance(event, FinalText) and barge["ended"] is not None:
+            if event.voice is not None and not event.voice.ok:  # someone else: finish the answer
+                self._decide("resume", "not your voice", event.text)
+                return
             speech_s = barge["ended"] - barge["start"]
             verdict, reason = classify(event.text, speech_s, self._agent_recent(),
                                        self.frontend.min_speech_s, self.backchannel_max)
@@ -673,6 +709,15 @@ class Orchestrator:
                 return
             if partial.strip() and not is_backchannel(partial):
                 break
+        # Voice ID: only you stop the answer. Someone behind you (or Nexa's own voice leaking
+        # into the mic) resumes it, so your question still gets answered.
+        check = getattr(self.frontend, "voice_check", None)
+        voice = await asyncio.get_running_loop().run_in_executor(None, check) if check else None
+        if barge is not self._barge or barge["decided"]:
+            return
+        if voice is not None and not voice.ok:
+            self._decide("resume", "not your voice", barge["partial"])
+            return
         self._decide("interrupt", "long speech", barge["partial"])
 
     def _decide(self, verdict: str, reason: str, text: str) -> None:

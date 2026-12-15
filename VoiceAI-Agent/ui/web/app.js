@@ -16,6 +16,7 @@ let settings = {};
 let liveUser = null;   // pending user bubble (words while speaking)
 let liveAgent = null;  // agent bubble being streamed
 let turns = 0;
+const CHECK_STEPS = ["phone", "earbuds", "voice", "myvoice"];  // app/startup_check.py
 
 // ---------------------------------------------------------------- connection
 function connect() {
@@ -39,6 +40,8 @@ function handle(m) {
     case "user_final": return userFinal(m.text);
     case "heard": return heard(m.text, m.unsure || []);
     case "vocabulary": return applyVocabulary(m.terms || []);
+    case "voice_id": return applyVoiceId(m);
+    case "enroll": return renderEnroll(m);
     case "agent_start": return agentStart();
     case "agent_delta": return agentDelta(m.text);
     case "turn": return finishTurn(m);
@@ -58,6 +61,8 @@ function applySnapshot(s) {
   muted = !!s.muted; renderMuted();
   if (s.settings && Object.keys(s.settings).length) applySettings(s.settings, s.settings.voices || []);
   applyVocabulary(s.vocabulary || []);
+  if (s.voice_id) applyVoiceId(s.voice_id);
+  if (s.enroll && s.enroll.status === "active") renderEnroll(s.enroll);
   setPhase(s.phase, s.error);
   setState(s.state);
 }
@@ -74,6 +79,9 @@ function renderStep(step, info) {
   li.className = `step-${info.status}`;
   li.querySelector(".label").textContent = info.label;
   li.querySelector(".detail").textContent = info.detail || "";
+  // Startup checks wait for you (phone, earbuds, a sentence): offer Skip while one is waiting.
+  const waiting = CHECK_STEPS.some((s) => document.querySelector(`[data-step="${s}"].step-active`));
+  $("skip-checks").classList.toggle("hidden", !waiting);
 }
 
 function setPhase(phase, error) {
@@ -165,6 +173,26 @@ function applyVocabulary(terms) {
   const box = $("vocabulary");
   if (document.activeElement !== box) box.value = terms.join("\n");
 }
+function applyVoiceId(v) {
+  $("voice-id-field").classList.toggle("hidden", !v.available);
+  $("voice-id-status").textContent = v.enrolled
+    ? `Nexa ignores other people talking near you. Your voice was recorded ${v.created} (${v.seconds} s, kept on this PC).`
+    : "Record your voice once (about 30 seconds) so Nexa can ignore other people talking near you.";
+  $("enroll-btn").textContent = v.enrolled ? "Record again" : "Record my voice";
+  $("forget-voice").classList.toggle("hidden", !v.enrolled);
+}
+function renderEnroll(e) {
+  const card = $("enroll");
+  card.classList.remove("hidden");
+  const active = e.status === "active";
+  $("enroll-sentence").textContent = active ? `“${e.sentence}”` : e.status === "done" ? "Your voice is saved." : "Cancelled.";
+  $("enroll-bar").style.width = `${Math.round((e.progress || 0) * 100)}%`;
+  $("enroll-heard").textContent = active && e.heard ? `heard: “${e.heard}”` : "";
+  $("enroll-note").textContent = e.note || "";
+  $("enroll-cancel").classList.toggle("hidden", !active);
+  $("enroll-close").classList.toggle("hidden", active);
+  if (!active) setTimeout(() => card.classList.add("hidden"), e.status === "done" ? 2500 : 800);
+}
 function agentStart() {
   liveAgent = bubble("agent", "", "live");
 }
@@ -234,6 +262,7 @@ function applySettings(s, voices) {
   $("silence-value").textContent = `${(s.silence_ms / 1000).toFixed(2)} s`;
   $("save-utterances").checked = !!s.save_utterances;
   $("listen-test").checked = !!s.listen_test;
+  $("voice-id").checked = s.voice_id !== false;
   const forced = location.hash.includes("light") ? "light" : location.hash.includes("dark") ? "dark" : "";
   setTheme(forced || s.theme || "dark");
 }
@@ -258,6 +287,7 @@ function openSettings(open) {
 
 // ---------------------------------------------------------------- wiring
 $("mute-btn").onclick = () => send({ cmd: "mute", muted: !muted });
+$("skip-checks").onclick = () => { send({ cmd: "skip_checks" }); $("skip-checks").classList.add("hidden"); };
 $("stop-btn").onclick = () => send({ cmd: "interrupt" });
 $("new-btn").onclick = () => send({ cmd: "new_chat" });
 $("settings-btn").onclick = () => openSettings(true);
@@ -266,6 +296,11 @@ $("scrim").onclick = () => openSettings(false);
 $("voice").onchange = (e) => saveSettings({ voice: e.target.value });
 $("save-utterances").onchange = (e) => saveSettings({ save_utterances: e.target.checked });
 $("listen-test").onchange = (e) => saveSettings({ listen_test: e.target.checked });
+$("voice-id").onchange = (e) => saveSettings({ voice_id: e.target.checked });
+$("enroll-btn").onclick = () => { openSettings(false); send({ cmd: "enroll_voice" }); };
+$("forget-voice").onclick = () => { if (confirm("Forget your recorded voice? Nexa will answer anyone until you record again.")) send({ cmd: "forget_voice" }); };
+$("enroll-cancel").onclick = () => send({ cmd: "cancel_enroll" });
+$("enroll-close").onclick = () => $("enroll").classList.add("hidden");
 $("save-vocabulary").onclick = () => {
   send({ cmd: "vocabulary", terms: $("vocabulary").value.split("\n") });
   toast("Words saved");

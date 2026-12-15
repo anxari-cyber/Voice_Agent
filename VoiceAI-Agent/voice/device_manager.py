@@ -15,6 +15,10 @@
   speaker, a working non-Bluetooth mic is preferred (`prefer_non_bluetooth_mic`): the earbuds
   stay in stereo mode and you can talk over Nexa. A speaker stream that stalls during a profile
   switch is reopened by the health check.
+- Mic only from the override (`mic_only_override`, phone-as-mic): only devices matching the mic
+  override are tried. A virtual cable sends silence until the phone streams: a silent entry is
+  accepted (WASAPI first; MME passes the probe only because it adds noise), never another mic
+  (the earbuds' mic would switch them to call mode).
 
 The audio front-end reads blocks through `read()` exactly as from a MicStream, so a device switch
 is invisible to the rest of the pipeline (it only gets `on_mic_change` to reset VAD/STT state).
@@ -57,7 +61,7 @@ class AudioManager:
                  on_mic_change: Callable[[], None] | None = None,
                  endpoints_fn: Callable[[], list] = endpoints,
                  bluetooth: list[str] | None = None, handsfree: list[str] | None = None,
-                 prefer_non_bluetooth_mic: bool = False) -> None:
+                 prefer_non_bluetooth_mic: bool = False, mic_only_override: bool = False) -> None:
         self.mic = mic
         self.player = player
         self.overrides = {"input": (mic_override or "").strip() or None,
@@ -73,6 +77,7 @@ class AudioManager:
         self.bluetooth = list(bluetooth or [])  # Windows drivers of Bluetooth endpoints (settings)
         self.handsfree = list(handsfree or [])  # ... of hands-free (call) endpoints
         self.prefer_non_bluetooth_mic = prefer_non_bluetooth_mic
+        self.mic_only_override = mic_only_override and self.overrides["input"] is not None
         self.bandwidth = None  # voice.bandwidth.BandwidthMonitor: is this mic narrowband?
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -159,6 +164,10 @@ class AudioManager:
             if (self.prefer_non_bluetooth_mic and not self.overrides["input"]
                     and output_is_bluetooth(defaults["output"], known, self.bluetooth)):
                 mic_options = non_bluetooth_first(mic_options, known, self.bluetooth)
+            if self.mic_only_override:
+                wanted = self.overrides["input"]
+                mic_options = [d for d in mic_options
+                               if (wanted.isdigit() and d.index == int(wanted)) or wanted.lower() in d.name.lower()]
             mic = self._select("input", self.mic, devices, host_apis, defaults["input"], mic_options)
             speaker_options = candidates("output", self.overrides["output"], defaults["output"], devices, host_apis)
             paired = (bluetooth_output_for(mic, speaker_options, known, self.handsfree)
@@ -187,6 +196,9 @@ class AudioManager:
                 skipped.append(f"{device.label}: can't be opened")
                 continue
             ok, why = stream.probe()
+            # A cable is silent until the phone streams. Keep the first entry that opens (WASAPI:
+            # the lowest delay) instead of MME, which "works" only because it adds noise.
+            ok = ok or (direction == "input" and self.mic_only_override and why.startswith("silent"))
             if ok:
                 if skipped:  # not the first choice: say why, so device trouble is visible
                     self.log("[audio] skipped " + "; ".join(skipped))
@@ -198,7 +210,8 @@ class AudioManager:
         if silent is not None:
             try:
                 stream.open(silent)
-                self.log(f"[audio] {silent.label} only sends silence (asleep or muted?). Using it anyway.")
+                if not (direction == "input" and self.mic_only_override):  # a cable is silent until fed
+                    self.log(f"[audio] {silent.label} only sends silence (asleep or muted?). Using it anyway.")
                 return silent
             except AudioDeviceError:
                 pass

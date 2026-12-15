@@ -119,7 +119,8 @@ def test_snapshot_remembers_state_history_and_settings() -> None:
 def test_settings_are_clamped_and_unknown_keys_dropped() -> None:
     result = clean_settings({"speed": 9, "silence_ms": 10, "theme": "neon", "evil": 1, "voice": "af_bella"}, DEFAULTS)
     assert result == {"speed": 1.4, "silence_ms": 400, "theme": "dark", "voice": "af_bella", "save_utterances": False,
-                      "listen_test": False}
+                      "listen_test": False, "voice_id": True}
+    assert clean_settings({"voice_id": "false"}, DEFAULTS)["voice_id"] is False
     assert clean_settings({"listen_test": True}, DEFAULTS)["listen_test"] is True
     assert clean_settings({"save_utterances": True}, DEFAULTS)["save_utterances"] is True
     assert clean_settings({"save_utterances": "yes please"}, DEFAULTS)["save_utterances"] is False
@@ -202,3 +203,19 @@ def test_interrupt_when_idle_does_nothing() -> None:
     orchestrator.interrupt()  # state is "listening": must not raise or cancel anything
     assert not orchestrator._interrupted
     orchestrator.close()
+
+
+def test_capture_takes_the_startup_sentence_out_of_the_conversation() -> None:
+    from ui.hub import EventUI, Hub
+
+    hub = Hub()
+    ui = EventUI(hub)
+    got = []
+    ui.capture = lambda kind, text: got.append((kind, text))
+    ui.user_partial("Hello")
+    ui.user_final("Hello Nexa.")
+    ui.heard("Hello Nexa.", [])
+    assert got == [("partial", "Hello"), ("final", "Hello Nexa.")]
+    assert hub.snapshot["history"] == []
+    ui.capture = None
+    ui.user_final("What time is it?")  # after the check: the normal conversation again

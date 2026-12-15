@@ -267,3 +267,41 @@ def test_override_is_respected_and_default_changes_are_ignored_for_it() -> None:
     assert mic.device.index == 1
     world.defaults["input"] = "Something Else"
     assert mgr.check_once() is False
+
+
+# ---- phone as mic: only the virtual cable, never another mic -------------------------------
+
+def test_mic_only_override_uses_the_silent_cable_instead_of_the_earbuds_mic() -> None:
+    world = FakeWorld([
+        dev(1, "CABLE Output (VB-Audio Virtual Cable)", WASAPI, inputs=2),
+        dev(2, "Headset (Gravity)", WASAPI, inputs=1, rate=16_000),
+        dev(3, "Headphones (Gravity)", WASAPI, outputs=2),
+    ], {"input": "Headset (Gravity)", "output": "Headphones (Gravity)"})
+    world.silent.add(1)  # the phone isn't streaming yet: the cable sends exact zeros
+    mgr, mic, _, logs = manager(world, mic_override="CABLE Output", mic_only_override=True)
+    mgr.start(monitor=False)
+    assert mic.device.index == 1
+    assert 2 not in mic.opened  # the earbuds' mic was never opened (it would start call mode)
+    assert not any("only sends silence" in line for line in logs)  # expected for a cable: no alarm
+
+
+def test_without_mic_only_override_a_silent_override_falls_back_to_a_working_mic() -> None:
+    world = FakeWorld([
+        dev(1, "CABLE Output (VB-Audio Virtual Cable)", WASAPI, inputs=2),
+        dev(2, "Microphone (USB Audio)", WASAPI, inputs=1),
+    ], {"input": "Microphone (USB Audio)"})
+    world.silent.add(1)
+    mgr, mic, _, _ = manager(world, mic_override="CABLE Output")
+    mgr.start(monitor=False)
+    assert mic.device.index == 2
+
+
+def test_mic_only_override_keeps_the_silent_wasapi_cable_over_noisy_mme() -> None:
+    world = FakeWorld([
+        dev(1, "CABLE Output (VB-Audio Virtual Cable)", WASAPI, inputs=2),
+        dev(2, "CABLE Output (VB-Audio Virtual ", MME, inputs=2),
+    ], {"input": "CABLE Output (VB-Audio Virtual Cable)"})
+    world.silent.add(1)  # measured 2026-12-15: WASAPI gives exact zeros, MME adds noise and "works"
+    mgr, mic, _, _ = manager(world, mic_override="CABLE Output", mic_only_override=True)
+    mgr.start(monitor=False)
+    assert mic.device.index == 1

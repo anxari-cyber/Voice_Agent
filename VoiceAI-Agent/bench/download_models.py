@@ -6,11 +6,14 @@ Files already on disk are skipped, so it is safe to run again.
 
 from __future__ import annotations
 
+import urllib.request
+
 from huggingface_hub import hf_hub_download
 
 from config.settings import load_settings
 
-MODELS_DIR = load_settings().models_dir
+SETTINGS = load_settings()
+MODELS_DIR = SETTINGS.models_dir
 KOKORO_TORCH_REPO = "hexgrad/Kokoro-82M"
 KOKORO_TORCH_FILES = ("config.json", "kokoro-v1_0.pth", "voices/af_heart.pt")
 PARAKEET_REPO = "istupakov/parakeet-tdt-0.6b-v2-onnx"
@@ -23,6 +26,9 @@ PARAKEET_FILES = (
 )
 SMART_TURN_REPO = "pipecat-ai/smart-turn-v3"
 SMART_TURN_FILE = "smart-turn-v3.2-cpu.onnx"
+# Voice ID (voice/speaker_id.py): 3D-Speaker CAM++, ONNX export from sherpa-onnx's release
+SPEAKER_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+               "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
 
 
 def main() -> None:
@@ -34,6 +40,13 @@ def main() -> None:
         hf_hub_download(KOKORO_TORCH_REPO, name, local_dir=MODELS_DIR / "kokoro-torch")
     print("Smart Turn v3.2")
     hf_hub_download(SMART_TURN_REPO, SMART_TURN_FILE, local_dir=MODELS_DIR / "smart_turn")
+    target = SETTINGS.voice_id_model
+    if not target.is_file():
+        print("Voice ID: CAM++ speaker model")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_suffix(".part")
+        urllib.request.urlretrieve(SPEAKER_URL, partial)
+        partial.replace(target)
     import spacy.util
 
     if not spacy.util.is_package("en_core_web_sm"):  # used by Kokoro's English phonemizer

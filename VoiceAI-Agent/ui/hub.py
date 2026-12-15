@@ -74,6 +74,10 @@ class Hub:
                 snap["muted"] = message["muted"]
             elif kind == "vocabulary":
                 snap["vocabulary"] = list(message.get("terms", []))
+            elif kind == "voice_id":
+                snap["voice_id"] = {k: v for k, v in message.items() if k not in ("type", "t")}
+            elif kind == "enroll":
+                snap["enroll"] = {k: v for k, v in message.items() if k not in ("type", "t")}
 
     def snapshot_message(self) -> str:
         with self._lock:
@@ -116,18 +120,29 @@ class EventUI:
     def __init__(self, hub: Hub) -> None:
         self.hub = hub
         self._agent: list[str] = []
+        # Startup "say something" check: words heard go here (kind "partial" / "final") instead
+        # of the conversation, so the test sentence doesn't appear as a turn.
+        self.capture: Callable[[str, str], None] | None = None
 
     def state(self, name: str) -> None:
         self.hub.publish({"type": "state", "state": name})
 
     def user_partial(self, text: str) -> None:
+        if self.capture is not None:
+            self.capture("partial", text)
+            return
         self.hub.publish({"type": "user_partial", "text": text})
 
     def user_final(self, text: str) -> None:
+        if self.capture is not None:
+            self.capture("final", text)
+            return
         self.hub.publish({"type": "user_final", "text": text})
 
     def heard(self, text: str, unsure: list[str]) -> None:
         """Listen test: what speech recognition heard (no answer follows)."""
+        if self.capture is not None:
+            return  # already reported by user_final
         self.hub.publish({"type": "heard", "text": text, "unsure": unsure})
 
     def agent_start(self) -> None:

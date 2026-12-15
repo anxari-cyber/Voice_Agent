@@ -32,6 +32,7 @@ class FinalText:
     at: float  # when the transcript was ready
     decode_ms: float
     mode: str  # "reused" | "tail" | "window" | "full"
+    voice: object = None  # voice.speaker_id.VoiceCheck (None: Voice ID off / not enrolled)
 
 
 @dataclass(frozen=True)

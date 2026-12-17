@@ -19,6 +19,9 @@
   override are tried. A virtual cable sends silence until the phone streams: a silent entry is
   accepted (WASAPI first; MME passes the probe only because it adds noise), never another mic
   (the earbuds' mic would switch them to call mode).
+- Headset mic first (`wired_mic_first`, with the phone mic): a plugged-in wired / USB mic (not
+  Bluetooth, not virtual) is used instead of the phone while it is plugged in; unplugged, the
+  phone mic is back within one check. Plugging it in or out reconfigures like a default change.
 
 The audio front-end reads blocks through `read()` exactly as from a MicStream, so a device switch
 is invisible to the rest of the pipeline (it only gets `on_mic_change` to reset VAD/STT state).
@@ -42,7 +45,7 @@ from voice.audio_devices import (
     non_bluetooth_first,
     output_is_bluetooth,
 )
-from voice.windows_audio import default_device_name, endpoints
+from voice.windows_audio import default_device_name, endpoints, wired_mic
 
 
 def reinit_portaudio() -> None:
@@ -61,7 +64,8 @@ class AudioManager:
                  on_mic_change: Callable[[], None] | None = None,
                  endpoints_fn: Callable[[], list] = endpoints,
                  bluetooth: list[str] | None = None, handsfree: list[str] | None = None,
-                 prefer_non_bluetooth_mic: bool = False, mic_only_override: bool = False) -> None:
+                 prefer_non_bluetooth_mic: bool = False, mic_only_override: bool = False,
+                 wired_mic_first: bool = False) -> None:
         self.mic = mic
         self.player = player
         self.overrides = {"input": (mic_override or "").strip() or None,
@@ -78,6 +82,8 @@ class AudioManager:
         self.handsfree = list(handsfree or [])  # ... of hands-free (call) endpoints
         self.prefer_non_bluetooth_mic = prefer_non_bluetooth_mic
         self.mic_only_override = mic_only_override and self.overrides["input"] is not None
+        self.wired_mic_first = wired_mic_first
+        self._wired: str | None = None  # the headset mic in use (wired_mic_first), by name
         self.bandwidth = None  # voice.bandwidth.BandwidthMonitor: is this mic narrowband?
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -139,6 +145,12 @@ class AudioManager:
             elif (not self.overrides[direction] and defaults[direction]
                   and defaults[direction] != self._seen_default[direction]):
                 reasons.append(f"Windows default {name} changed to {defaults[direction]}")
+        known = self.endpoints_fn() if self.wired_mic_first else []
+        if known:  # [] = Windows didn't answer: not a reason to drop the headset
+            wired = wired_mic(known, self.bluetooth)
+            name = wired.name if wired else None
+            if name != self._wired:
+                reasons.append(f"headset microphone plugged in: {name}" if name else "headset microphone unplugged")
         if not reasons:
             return False
         self.configure("; ".join(reasons), reinit=True, defaults=defaults)
@@ -168,6 +180,12 @@ class AudioManager:
                 wanted = self.overrides["input"]
                 mic_options = [d for d in mic_options
                                if (wanted.isdigit() and d.index == int(wanted)) or wanted.lower() in d.name.lower()]
+            wired = wired_mic(known, self.bluetooth) if self.wired_mic_first else None
+            self._wired = wired.name if wired else None
+            if wired is not None:  # the headset mic first, the phone (cable) if it fails
+                headset = candidates("input", wired.name, None, devices, host_apis)
+                headset = [d for d in headset if wired.name.lower() in d.name.lower()]
+                mic_options = headset + [d for d in mic_options if d not in headset]
             mic = self._select("input", self.mic, devices, host_apis, defaults["input"], mic_options)
             speaker_options = candidates("output", self.overrides["output"], defaults["output"], devices, host_apis)
             paired = (bluetooth_output_for(mic, speaker_options, known, self.handsfree)

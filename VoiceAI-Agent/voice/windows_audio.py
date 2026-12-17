@@ -64,6 +64,19 @@ class Endpoint:
     id: str = ""  # Windows endpoint id ("{0.0.0.00000000}.{guid}"), for set_default_device
 
 
+def is_virtual(endpoint: Endpoint) -> bool:
+    """A virtual device (VB-CABLE: driver ROOT), not something you can hear or talk into."""
+    name = endpoint.name.lower()
+    return endpoint.enumerator.upper() == "ROOT" or "vb-audio" in name or "virtual" in name
+
+
+def wired_mic(known: list[Endpoint], bluetooth: list[str]) -> Endpoint | None:
+    """A plugged-in headset / USB microphone: an active input that is neither Bluetooth nor
+    virtual (the PC's mic socket only shows up while something is plugged into it)."""
+    return next((e for e in known if e.direction == "input" and e.enumerator not in bluetooth
+                 and not is_virtual(e)), None)
+
+
 def endpoints() -> list[Endpoint]:
     """Active Windows audio endpoints with their driver and physical device. [] if unknown."""
     if not _com_ready():

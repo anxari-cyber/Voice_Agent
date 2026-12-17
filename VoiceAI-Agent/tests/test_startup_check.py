@@ -345,3 +345,37 @@ def test_with_follow_earbuds_no_earbuds_doesnt_block_the_start() -> None:
     assert c.earbuds()
     assert world.default == WIRED.name  # off the cable
     assert steps[-1][:2] == ("earbuds", "done") and WIRED.name in steps[-1][2]
+
+
+# ---- a wired headset with a mic: its mic and its headphones ----------------------------------
+
+JACK_MIC = Endpoint("Microphone (High Definition Audio Device)", "input", "HDAUDIO", "hda", "{0.0.1.00000000}.{jackmic}")
+WIRED_HDA = Endpoint("Headphones (High Definition Audio Device)", "output", "HDAUDIO", "hda", "{0.0.0.00000000}.{jack2}")
+
+
+def test_headset_plugged_in_moves_the_speaker_off_the_earbuds_and_back_when_unplugged() -> None:
+    player = FakePlayer(GRAVITY.name)
+    world = World([GRAVITY, WIRED_HDA, MONITOR, CABLE_IN], GRAVITY.name, player)
+    dog, notices = watchdog(world)
+    dog.check_once()
+    assert world.set_calls == []
+    world.known.append(JACK_MIC)  # headset plugged in
+    dog.check_once()
+    assert world.default == WIRED_HDA.name and "Headset plugged in" in notices[-1]
+    dog.check_once()
+    assert world.default == WIRED_HDA.name  # stays
+    world.known.remove(JACK_MIC)  # unplugged: the earbuds are still there
+    dog.check_once()
+    assert world.default == GRAVITY.name and "Headset unplugged" in notices[-1]
+
+
+def test_headset_already_plugged_in_at_start_skips_the_phone_and_earbuds_waits() -> None:
+    cfg = settings()
+    cfg.follow_earbuds = cfg.headset_mic_first = True
+    player = FakePlayer(GRAVITY.name)
+    world = World([GRAVITY, WIRED_HDA, CABLE_IN, JACK_MIC], GRAVITY.name, player)
+    c, steps, tts, apps = check(FakeMic(level_after=None), player, world, cfg=cfg)
+    assert c.phone() and "headset mic" in steps[-1][2] and not apps.ensured
+    assert c.earbuds()
+    assert world.default == WIRED_HDA.name and steps[-1] == ("earbuds", "done", f"headset: {WIRED_HDA.name}")
+    assert tts.said == []

@@ -23,7 +23,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 from voice.audio_devices import same_device
-from voice.windows_audio import Endpoint, default_device_name, endpoints, set_default_device
+from voice.windows_audio import (
+    Endpoint,
+    default_device_name,
+    endpoints,
+    is_virtual,
+    set_default_device,
+    wired_mic,
+)
 
 CHECK_STEPS = (
     ("phone", "Phone microphone"),
@@ -209,12 +216,6 @@ def pick_earbuds(known: list[Endpoint], default_output: str | None, bluetooth: l
     return next((e for e in found if e.name == default_output), found[0] if found else None)
 
 
-def is_virtual(endpoint: Endpoint) -> bool:
-    """A virtual device (VB-CABLE: driver ROOT), not something you can hear."""
-    name = endpoint.name.lower()
-    return endpoint.enumerator.upper() == "ROOT" or "vb-audio" in name or "virtual" in name
-
-
 def pick_speaker(known: list[Endpoint], bluetooth: list[str], handsfree: list[str]) -> Endpoint | None:
     """The speaker to fall back to: earbuds, else wired headphones, else speakers, else any real
     output (a monitor's HDMI audio). Never the virtual cable or a hands-free (call) endpoint."""
@@ -230,10 +231,25 @@ def pick_speaker(known: list[Endpoint], bluetooth: list[str], handsfree: list[st
     return min(real, key=rank) if real else None
 
 
+def headset_speaker(known: list[Endpoint], mic: Endpoint, bluetooth: list[str]) -> Endpoint | None:
+    """The headphones that go with a wired headset mic: an output of the same physical device
+    (sound card), headphones before speakers; else the best wired output."""
+    real = [e for e in known if e.direction == "output" and not is_virtual(e) and e.enumerator not in bluetooth]
+    if not real:
+        return None
+
+    def rank(e: Endpoint) -> tuple[bool, bool, bool]:
+        name = e.name.lower()
+        return (e.physical != mic.physical, "headphone" not in name and "headset" not in name, "speaker" not in name)
+
+    return min(real, key=rank)
+
+
 class SpeakerWatchdog:
     """While Nexa runs (phone mic): earbuds that connect become the speaker; when they
     disconnect, or Windows falls back to the virtual cable (silent: nobody hears Nexa), the best
-    real speaker is used (wired headphones first). The audio manager follows the Windows default
+    real speaker is used (wired headphones first). A wired headset mic that is plugged in brings
+    its headphones with it (the audio manager moves the mic); unplugged, the earbuds are back. The audio manager follows the Windows default
     within 2 s, so no restart is needed. A speaker you pick yourself is left alone, unless it is
     the cable."""
 
@@ -244,6 +260,7 @@ class SpeakerWatchdog:
         self.log, self.bluetooth, self.handsfree, self.every_s = log, list(bluetooth), list(handsfree), every_s
         self.endpoints_fn, self.default_fn, self.set_default = endpoints_fn, default_fn, set_default
         self._seen: set[str] | None = None  # earbuds connected at the last check (None: first check)
+        self._headset: str | None = None  # wired headset mic at the last check
         self._stop = threading.Event()
 
     def _switch(self, target: Endpoint, default: str | None, why: str) -> None:
@@ -258,6 +275,16 @@ class SpeakerWatchdog:
         earbuds = bluetooth_headphones(known, self.bluetooth, self.handsfree)
         ids = {e.id for e in earbuds}
         first, seen, self._seen = self._seen is None, self._seen or set(), ids
+        mic = wired_mic(known, self.bluetooth)
+        had_headset, self._headset = self._headset, mic.name if mic else None
+        if mic is not None and mic.name != had_headset:  # headset plugged in: its headphones
+            target = headset_speaker(known, mic, self.bluetooth)
+            if target is not None:
+                self._switch(target, default, "Headset plugged in")
+            return
+        if mic is None and had_headset and earbuds:  # headset unplugged: back to the earbuds
+            self._switch(earbuds[0], default, "Headset unplugged")
+            return
         new = [e for e in earbuds if e.id not in seen]
         if new and not first:
             self._switch(new[0], default, "Earbuds connected")
@@ -319,9 +346,19 @@ class StartupCheck:
         self.earbuds()
 
     # -- 1. phone mic ----------------------------------------------------------------------------
+    def _headset(self) -> Endpoint | None:
+        """The wired headset mic Nexa uses instead of the phone (headset_mic_first), or None."""
+        if not (self.settings.phone_mic and getattr(self.settings, "headset_mic_first", False)):
+            return None
+        return wired_mic(self.endpoints_fn(), self.settings.bluetooth_enumerators)
+
     def phone(self) -> bool:
         if not self.settings.phone_mic:
             self._show("phone", "done", "not used (phone_mic is off)")
+            return True
+        headset = self._headset()
+        if headset is not None:
+            self._show("phone", "done", f"not needed: using your headset mic ({headset.name})")
             return True
         self._show("phone", "active", "starting the AndroidMic PC app")
         if self.app.ensure() == "missing":
@@ -348,6 +385,14 @@ class StartupCheck:
     # -- 2. earbuds ------------------------------------------------------------------------------
     def earbuds(self) -> bool:
         settings = self.settings
+        headset = self._headset()
+        if headset is not None:  # the headset's own headphones, not the earbuds
+            known = self.endpoints_fn()
+            target = headset_speaker(known, headset, settings.bluetooth_enumerators)
+            if target is not None and self.default_fn("output") != target.name:
+                self.set_default(target.id)
+            self._show("earbuds", "done", f"headset: {target.name if target else headset.name}")
+            return True
         tried: set[str] = set()
         while not self._skipped("earbuds"):
             default = self.default_fn("output")

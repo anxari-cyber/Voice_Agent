@@ -305,3 +305,73 @@ def test_mic_only_override_keeps_the_silent_wasapi_cable_over_noisy_mme() -> Non
     mgr, mic, _, _ = manager(world, mic_override="CABLE Output", mic_only_override=True)
     mgr.start(monitor=False)
     assert mic.device.index == 1
+
+
+# ---- phone mic + a wired headset: the headset mic while it is plugged in --------------------
+
+CABLE = dev(1, "CABLE Output (VB-Audio Virtual Cable)", WASAPI, inputs=2)
+JACK_MIC = dev(30, "Microphone (High Definition Audio Device)", WASAPI, inputs=2)
+JACK_OUT = dev(31, "Headphones (High Definition Audio Device)", WASAPI, outputs=2)
+EARBUDS_MIC = dev(2, "Headset (Gravity)", WASAPI, inputs=1, rate=16_000)
+
+
+def headset_world(plugged: bool):
+    world = FakeWorld([CABLE, EARBUDS_MIC, JACK_OUT, *([JACK_MIC] if plugged else [])],
+                      {"input": "CABLE Output (VB-Audio Virtual Cable)",
+                       "output": "Headphones (High Definition Audio Device)"})
+    world.known = [ep("CABLE Output (VB-Audio Virtual Cable)", "input", "ROOT", "cable"),
+                   ep("Headset (Gravity)", "input", "BTHHFENUM", "gravity"),
+                   ep("Headphones (High Definition Audio Device)", "output", "HDAUDIO", "hda")]
+    if plugged:
+        world.known.append(ep("Microphone (High Definition Audio Device)", "input", "HDAUDIO", "hda"))
+    return world
+
+
+def test_wired_headset_mic_is_used_instead_of_the_phone_and_never_the_earbuds_mic() -> None:
+    world = headset_world(plugged=True)
+    mgr, mic, _, _ = manager(world, mic_override="CABLE Output", mic_only_override=True, wired_mic_first=True,
+                             bluetooth=BT, endpoints_fn=lambda: world.known)
+    mgr.start(monitor=False)
+    assert mic.device.index == 30
+    assert 2 not in mic.opened
+
+
+def test_headset_mic_plugged_in_and_out_switches_without_a_restart() -> None:
+    world = headset_world(plugged=False)
+    mgr, mic, _, logs = manager(world, mic_override="CABLE Output", mic_only_override=True, wired_mic_first=True,
+                                bluetooth=BT, endpoints_fn=lambda: world.known)
+    mgr.start(monitor=False)
+    assert mic.device.index == 1  # the phone
+    assert mgr.check_once() is False
+
+    plugged = headset_world(plugged=True)  # plug the headset in
+    world.devices, world.known = plugged.devices, plugged.known
+    assert mgr.check_once() is True
+    assert mic.device.index == 30
+    assert any("Microphone switched to: Microphone (High Definition Audio Device)" in line for line in logs)
+    assert mgr.check_once() is False  # stays put
+
+    unplugged = headset_world(plugged=False)  # and out again: back to the phone
+    world.devices, world.known = unplugged.devices, unplugged.known
+    world.unplugged.add(30)
+    assert mgr.check_once() is True
+    assert mic.device.index == 1
+
+
+def test_windows_not_answering_is_not_an_unplugged_headset() -> None:
+    world = headset_world(plugged=True)
+    answer = {"known": world.known}
+    mgr, mic, _, _ = manager(world, mic_override="CABLE Output", mic_only_override=True, wired_mic_first=True,
+                             bluetooth=BT, endpoints_fn=lambda: answer["known"])
+    mgr.start(monitor=False)
+    answer["known"] = []  # COM error
+    assert mgr.check_once() is False
+    assert mic.device.index == 30
+
+
+def test_without_wired_mic_first_the_phone_stays_the_mic() -> None:
+    world = headset_world(plugged=True)
+    mgr, mic, _, _ = manager(world, mic_override="CABLE Output", mic_only_override=True,
+                             bluetooth=BT, endpoints_fn=lambda: world.known)
+    mgr.start(monitor=False)
+    assert mic.device.index == 1

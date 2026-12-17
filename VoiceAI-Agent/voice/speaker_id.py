@@ -104,6 +104,21 @@ class VoiceCheck:
         return f"{'your voice' if self.ok else 'not your voice'} ({self.score:.2f})"
 
 
+@dataclass(frozen=True)
+class VoiceSplit:
+    """A turn split by voice (VoiceID.split)."""
+
+    mine: float  # seconds of your speech
+    other: float  # seconds of someone else's speech
+    labels: list[str]  # per 0.5 s: "me" | "other" | "" (silence)
+    scores: list[float]  # each judged window vs your voice
+    keep: np.ndarray | None  # both voices: the audio with the other voice silenced, else None
+
+    @property
+    def mixed(self) -> bool:
+        return self.mine > 0 and self.other > 0
+
+
 class VoiceID:
     """The gate: is this turn the enrolled user? Without a profile every turn passes."""
 
@@ -131,6 +146,70 @@ class VoiceID:
         score = float(self.embedder.embed(audio) @ profile.embedding)
         threshold = self.short_threshold if seconds < self.short_s else self.threshold
         return VoiceCheck(round(score, 3), score >= threshold, round(seconds, 2), threshold)
+
+    def split(self, audio: np.ndarray, threshold: float = 0.42, window_s: float = 1.0,
+              hop_s: float = 0.5, edge_mean: float = 0.33) -> VoiceSplit | None:
+        """Who spoke when: 1 s windows every 0.5 s, each compared with your voice. Someone
+        talking in the same turn as you (before, after or between your words) is found here,
+        where a score for the whole turn only gives an average of both voices (measured
+        2026-12-17 on the headset: your windows 0.45-0.85, a friend's 0.07-0.36, whole mixed
+        turns 0.41-0.47). None without a profile or with less than one window of audio."""
+        profile = self.profile
+        if profile is None or audio is None or len(audio) < window_s * SAMPLE_RATE:
+            return None
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        frame = SAMPLE_RATE // 100  # 10 ms
+        levels = np.sqrt(np.mean(audio[: len(audio) // frame * frame].reshape(-1, frame) ** 2, axis=1))
+        loud = float(np.percentile(levels, 95))
+        if loud <= 0:
+            return None
+        active = levels > max(loud * 10 ** (-30 / 20), 1e-5)  # speech: within 30 dB of the loudest
+        win, hop = int(window_s * SAMPLE_RATE), int(hop_s * SAMPLE_RATE)
+        slots = int(np.ceil(len(audio) / hop))
+        sums, counts, best = np.zeros(slots), np.zeros(slots), np.full(slots, -1.0)
+        scores: list[float] = []
+        for start in range(0, max(1, len(audio) - win + hop), hop):
+            first, last = start // frame, min(len(active), (start + win) // frame)
+            if last <= first or active[first:last].mean() < 0.3:
+                continue  # mostly silence: nothing to judge
+            score = float(self.embedder.embed(audio[start : start + win]) @ profile.embedding)
+            scores.append(score)
+            for slot in range(start // hop, min(slots, (start + win) // hop)):
+                sums[slot] += score
+                counts[slot] += 1
+                best[slot] = max(best[slot], score)
+        if not scores:
+            return None
+        slot_level = np.array([float(np.sqrt(np.mean(audio[i * hop : (i + 1) * hop] ** 2)))
+                               for i in range(slots)])
+        speaking = [i for i in range(slots) if counts[i]]
+        loudest = float(np.max(slot_level[speaking])) if speaking else 0.0
+        labels = []  # per 0.5 s slot: "me" | "other" | "" (silence)
+        for slot in range(slots):
+            first, last = slot * hop // frame, min(len(active), (slot + 1) * hop // frame)
+            speech = last > first and active[first:last].mean() >= 0.2
+            if counts[slot] == 0 or not speech:
+                labels.append("")
+            else:
+                # Yours: its windows average `threshold`, or (the edges of your words) a window
+                # over it is clearly you, the average isn't mostly someone else, and it's within
+                # 6 dB of the turn's loudest speech (you are the one at the mic). The average alone cut your words' edges
+                # (a window half you, half silence or a friend scores low): live 14:49, your
+                # 1.5 s question was counted as 0.5 s and the turn dropped. The loudness check
+                # keeps a quiet stretch (a friend across the room, noise) that happens to score
+                # one high window from growing into "you" (live 14:48: one 0.47 at -57 dB).
+                mean = sums[slot] / counts[slot]
+                yours = mean >= threshold or (best[slot] >= threshold and mean >= edge_mean
+                                              and slot_level[slot] >= loudest / 2)
+                labels.append("me" if yours else "other")
+        mine = labels.count("me") * hop_s
+        other = labels.count("other") * hop_s
+        keep = audio.copy()
+        for slot, label in enumerate(labels):
+            if label == "other":
+                keep[slot * hop : (slot + 1) * hop] = 0.0
+        return VoiceSplit(round(mine, 2), round(other, 2), labels, [round(s, 3) for s in scores],
+                          keep if mine and other else None)
 
     def set_profile(self, profile: VoiceProfile) -> None:
         profile.save(self.profile_path)

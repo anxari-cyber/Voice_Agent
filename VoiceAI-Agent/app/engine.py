@@ -106,7 +106,8 @@ def build_engine(
                          bluetooth=settings.bluetooth_enumerators, handsfree=settings.bluetooth_handsfree_enumerators,
                          prefer_non_bluetooth_mic=settings.prefer_non_bluetooth_mic,
                          speaker_override=settings.speaker_device, log=log,
-                         mic_only_override=settings.phone_mic)
+                         mic_only_override=settings.phone_mic,
+                         wired_mic_first=settings.phone_mic and settings.headset_mic_first)
     audio.start(monitor=False)
     progress("devices", "done", mic.device.label if mic.is_open else "waiting for a microphone")
     source, canceller = audio, None
@@ -193,6 +194,11 @@ def build_engine(
                              bargein=bargein, vocabulary=vocabulary, listen_log=listen_log,
                              unsure_rule=(settings.repeat_word_logprob, settings.repeat_min_words,
                                           settings.repeat_min_fraction), voice_id=voice_id)
+    frontend.short_word_min_s = settings.short_word_min_ms / 1000
+    frontend.short_word_threshold = settings.short_word_voice_threshold
+    frontend.not_english_reply = settings.not_english_reply
+    frontend.not_english_min_s = settings.not_english_min_s
+    frontend.not_english_every_s = settings.not_english_every_s
 
     from voice.bandwidth import NARROWBAND_WARNING, BandwidthMonitor
 
@@ -213,7 +219,11 @@ def build_engine(
                                 warmer=warmer, chunker_factory=ClauseChunker, ui=ui,
                                 speculate=settings.speculate, bargein=bargein, canceller=canceller,
                                 backchannel_max_ms=settings.backchannel_max_ms, vad_end_ms=settings.vad_end_ms,
-                                repeat_max_in_row=settings.repeat_max_in_row)
+                                repeat_max_in_row=settings.repeat_max_in_row,
+                                voice_first=settings.bargein_voice_first,
+                                voice_first_ms=settings.bargein_voice_first_ms,
+                                voice_recheck_ms=settings.bargein_voice_recheck_ms,
+                                voice_other_max=settings.bargein_voice_other_max)
     orchestrator.vocabulary, orchestrator.builder_hint = vocabulary, settings.vocabulary_in_prompt
     audio.start_monitor()
     if phone_watchdog is not None:  # the phone dropped off while talking: be ready for it again

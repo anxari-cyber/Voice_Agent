@@ -96,6 +96,7 @@ class _Pending:
     words: list = field(default_factory=list)  # (word, log-probability) of the final transcript
     unsure: tuple[str, ...] = ()
     voice: object = None  # Voice ID verdict (voice.speaker_id.VoiceCheck) or None
+    short_yours: bool = False  # under min_speech_s, but Voice ID says it's you ("Hello?"): answer it
 
 
 class AudioFrontEnd:
@@ -130,6 +131,21 @@ class AudioFrontEnd:
         self.listen_log = listen_log  # listen test: every committed turn saved (audio + text)
         self.voice_id = voice_id  # voice.speaker_id.VoiceID: ignore other people's speech, or None
         self.voice_id_paused = False  # while enrolling: everyone passes
+        self.split_threshold = 0.42  # a 1 s window this close to your voice is you (voice_turn)
+        self.split_min_mine_s = 1.0  # with another voice in the turn, this much of yours to answer
+        # A real word shorter than min_speech_s ("Hello?", "Hey.") is answered when Voice ID is
+        # sure it's you (live 2026-12-17: your short words 0.49-0.52, a friend's 0.28-0.37).
+        # Without a profile the old rule stays: too short = noise. Barge-in already stops Nexa
+        # for a short real word, so dropping it here left Nexa silent ("why you are ignoring").
+        self.short_word_min_s = 0.15
+        # Your voice for this long but no English words (Urdu, Punjabi: the recogniser is
+        # English-only and returns nothing): say `not_english_reply` instead of staying silent,
+        # at most once per `not_english_every_s`. "" = off.
+        self.not_english_reply = ""
+        self.not_english_min_s = 1.5
+        self.not_english_every_s = 30.0
+        self._not_english_at = -1e9
+        self.short_word_threshold = 0.45
         self.audio_tap: Callable[[np.ndarray, str], None] | None = None  # (speech audio, text) per turn
         self.speech_end_sample = 0  # where the last speech ended inside the utterance audio
         # While the agent answers, the VAD opens a segment faster (1 window instead of 2, and
@@ -196,6 +212,75 @@ class AudioFrontEnd:
             return voice_id.check(audio) if audio is not None and len(audio) else None
         except Exception:  # noqa: BLE001 - Voice ID must never stop Nexa from listening
             return None
+
+    def _yours_without_words(self, now: float) -> bool:
+        """The turn had no words, but at least `not_english_min_s` of it was your voice (and the
+        English-only notice is on and not said in the last `not_english_every_s`). Live
+        2026-12-17 14:56-14:59: you spoke Urdu, Voice ID 0.54-0.64, Parakeet v2 and v3 both
+        returned nothing; Nexa stayed silent and looked stuck."""
+        if not self.not_english_reply or now - self._not_english_at < self.not_english_every_s:
+            return False
+        voice_id = self.voice_id
+        if voice_id is None or self.voice_id_paused or not voice_id.enrolled:
+            return False
+        try:
+            audio = self.stt.audio()[: max(0, int(self.speech_end_sample))]
+            whole = voice_id.check(audio) if len(audio) else None
+            if whole is None or not whole.ok:
+                return False
+            split = voice_id.split(audio, threshold=self.split_threshold)
+            mine = split.mine if split is not None else whole.seconds
+            if mine < self.not_english_min_s:
+                return False
+        except Exception:  # noqa: BLE001 - Voice ID must never stop Nexa from listening
+            return False
+        self._not_english_at = now
+        return True
+
+    def _short_word(self, text: str, speech_s: float) -> bool:
+        """Too short for the noise rule, but a real word long enough to check whose voice it is."""
+        return (speech_s >= self.short_word_min_s
+                and ignore_reason(text, self.min_speech_s, self.min_speech_s) is None)
+
+    def _short_voice(self, audio: np.ndarray):
+        """Voice ID for a short word, with the stricter short-word bar. None: no profile/off."""
+        check = self.voice_check(audio)
+        if check is None:
+            return None
+        from voice.speaker_id import VoiceCheck
+
+        bar = max(check.threshold, self.short_word_threshold)
+        return VoiceCheck(check.score, check.score >= bar, check.seconds, bar)
+
+    def voice_turn(self, audio: np.ndarray, text: str):
+        """Voice ID for a finished turn, window by window: (verdict, split, your words).
+
+        Turns are judged by who spoke when (VoiceID.split), not by one score for the whole
+        turn: a friend talking before, after or between your words used to pull a mixed turn
+        either way (answered with their words in it, or your question dropped). Now:
+        - only your voice -> answered as heard; only someone else -> ignored;
+        - both -> their part is silenced and the turn transcribed again: your words only.
+        Short turns (< 1 s) keep the single whole-turn check. Never raises."""
+        voice_id = self.voice_id
+        if voice_id is None or self.voice_id_paused or not voice_id.enrolled or audio is None or not len(audio):
+            return None, None, None
+        try:
+            whole = voice_id.check(audio)
+            split = voice_id.split(audio, threshold=self.split_threshold)
+            if split is None:  # too short for windows
+                return whole, None, None
+            from voice.speaker_id import VoiceCheck
+
+            mine_enough = split.mine >= self.split_min_mine_s or (split.mine > 0 and split.other == 0)
+            verdict = VoiceCheck(whole.score, mine_enough, whole.seconds, whole.threshold)
+            if not mine_enough or not split.mixed:
+                return verdict, split, None
+            mine_text = self.stt.final_engine.transcribe(split.keep).strip()
+            if not mine_text:  # nothing left to read: keep the turn if it was mostly you
+                return VoiceCheck(whole.score, split.mine >= split.other, whole.seconds, whole.threshold), split, None
+            return verdict, split, mine_text
+        except Exception:  # noqa: BLE001 - Voice ID must never stop Nexa from listening
+            return None, None, None
 
     def _wait_for(self, pending: _Pending) -> float:
         """Silence needed before this turn commits. Entity mode overrides Smart Turn."""
@@ -271,6 +356,19 @@ class AudioFrontEnd:
                 happened = arrived - (vad_samples - event.sample) / SAMPLE_RATE
                 if event.kind == "speech_start":
                     segment_start = happened
+                    if pending and pending.voice is not None and not pending.voice.ok:
+                        # Someone else spoke, then speech again within the join window: a new
+                        # turn, not the same one. Joined, your question right after a friend's
+                        # words was one mixed turn that came out with no words (live 14:56:23,
+                        # 14:56:37, 14:56:52: you 0.2 s after them, no reply).
+                        reason = ignore_reason(pending.text, pending.speech_s, self.min_speech_s) \
+                            or pending.voice.describe()
+                        self._save_utterance(pending, reason)
+                        self.ignored += 1
+                        self.on_ignored(pending.text, reason)
+                        self.stt.cancel()
+                        pre_roll.extend(gap[-self.pre_roll_blocks:])
+                        pending, gap, speech_s = None, [], 0.0
                     if pending:  # a pause inside the join window: the same turn goes on
                         self.stt.resume(np.concatenate(gap) if gap else None)
                         pending, gap = None, []
@@ -300,9 +398,19 @@ class AudioFrontEnd:
                     pending = _Pending(text, happened, ready, speech_s, words=words,
                                        unsure=unsure_words(words, self.unsure_rule))
                     speculate = ignore_reason(text, speech_s, self.min_speech_s) is None
-                    if speculate:  # someone else talking? (~40 ms, inside the join wait)
-                        pending.voice = self.voice_check(self.stt.audio()[: max(0, self.speech_end_sample)])
-                        speculate = pending.voice is None or pending.voice.ok
+                    split = None
+                    if not speculate and self._short_word(text, speech_s):
+                        pending.voice = self._short_voice(self.stt.audio()[: max(0, self.speech_end_sample)])
+                        pending.short_yours = speculate = pending.voice is not None and pending.voice.ok
+                    elif speculate:  # someone else talking? (~40-200 ms, inside the join wait)
+                        pending.voice, split, mine_text = self.voice_turn(
+                            self.stt.audio()[: max(0, self.speech_end_sample)], text)
+                        if mine_text is not None and mine_text != text:  # another voice was cut out
+                            text = mine_text
+                            pending = _Pending(text, happened, ready, speech_s, voice=pending.voice)
+                            self.stt.partial_text = text
+                        speculate = (pending.voice is None or pending.voice.ok) and \
+                            ignore_reason(text, speech_s, self.min_speech_s) is None
                     self._mark("speech_end", at=happened)
                     self._mark("stt_final", at=ready, mode=info.get("mode"))
                     self.emit(SpeechEnd(happened))
@@ -328,7 +436,9 @@ class AudioFrontEnd:
                     self._mark("turn_soft_end", complete=pending.complete, why=why,
                                probability=None if probability is None else round(probability, 3),
                                **({"voice": pending.voice.score, "voice_ok": pending.voice.ok}
-                                  if pending.voice is not None else {}))
+                                  if pending.voice is not None else {}),
+                               **({"voice_mine_s": split.mine, "voice_other_s": split.other}
+                                  if split is not None else {}))
                     self.emit(SoftEnd(text, happened, ready, speculate, pending.complete, probability,
                                       unsure=pending.unsure))
 
@@ -339,9 +449,15 @@ class AudioFrontEnd:
             wait = self._wait_for(pending) if pending else self.join_window
             if pending and arrived - pending.speech_end >= wait:
                 reason = ignore_reason(pending.text, pending.speech_s, self.min_speech_s)
+                reply = ""
+                if reason == "no words recognised" and self._yours_without_words(arrived):
+                    reason, reply = None, self.not_english_reply
+                if reason is not None and pending.short_yours and \
+                        ignore_reason(pending.text, self.min_speech_s, self.min_speech_s) is None:
+                    reason = None  # a short word, and Voice ID says it's you
                 if reason is None and pending.voice is not None and not pending.voice.ok:
                     reason = pending.voice.describe()  # someone else: don't answer, keep listening
-                self._save_utterance(pending, reason)
+                self._save_utterance(pending, reason or ("not English: told you" if reply else None))
                 if reason:  # noise / a filler sound: don't answer, keep listening
                     self.ignored += 1
                     self.on_ignored(pending.text, reason)
@@ -360,14 +476,14 @@ class AudioFrontEnd:
                                          unsure=list(pending.unsure), why=pending.why,
                                          speech_end_sample=int(self.speech_end_sample),
                                          voice=None if pending.voice is None else pending.voice.score)
-                tap = self.audio_tap
+                tap = None if reply else self.audio_tap
                 if tap is not None:  # Voice ID enrolment collects your sentences
                     try:
                         tap(self.stt.audio()[: max(0, int(self.speech_end_sample))], pending.text)
                     except Exception:  # noqa: BLE001, S110 - never stop listening for a listener
                         pass
                 self.emit(TurnCommit(pending.text, pending.speech_end, pending.final_ready, now,
-                                     reason=pending.why, unsure=pending.unsure))
+                                     reason=pending.why, unsure=pending.unsure, reply=reply))
                 pending, gap = None, []
 
 
@@ -450,7 +566,24 @@ class _Answer:
     commit: TurnCommit | None = None
     unsure: tuple[str, ...] = ()
     prompt_text: str = ""  # what the model gets (text + unsure-word note); memory keeps `text`
+    fixed: str = ""  # say exactly this, without the model (TurnCommit.reply)
     carry: bool = False  # interrupted before anything was heard: the next turn continues this one
+
+
+class _FixedReply:
+    """An LLM stream that only says `text` (a notice such as "I only understand English")."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.stats: dict = {}
+
+    def __iter__(self):
+        from agent.llm import Delta
+
+        yield Delta(content=self.text, done=True)
+
+    def cancel(self) -> None:
+        pass
 
 
 @dataclass(frozen=True)
@@ -465,7 +598,8 @@ class Orchestrator:
                  on_state: Callable[[str], None] | None = None, speculate: bool = True,
                  slow_token_ms: float = 200, bargein: bool = False, canceller=None,
                  backchannel_max_ms: int = 500, vad_end_ms: int = 200, warmup_pause_ms: int = 300,
-                 early_ms: int = 500, repeat_max_in_row: int = 1) -> None:
+                 early_ms: int = 500, repeat_max_in_row: int = 1, voice_first: bool = True,
+                 voice_first_ms: int = 450, voice_recheck_ms: int = 800, voice_other_max: float = 0.25) -> None:
         self.frontend = frontend
         self.llm = llm
         self.builder = builder
@@ -502,6 +636,15 @@ class Orchestrator:
         self.confirm_s = (backchannel_max_ms + vad_end_ms) / 1000  # by then a short word has ended
         self.warmup_pause_s = warmup_pause_ms / 1000
         self.early_s = early_ms / 1000
+        # Voice ID first (with a voice profile): other people's speech never pauses the answer.
+        # Speaker embeddings separate the user from others after ~0.4 s of speech (measured
+        # 2026-12-17 on the user's recordings: you >= 0.43, others <= 0.16; ~10 ms per check),
+        # so the speaker is paused only once the voice is yours ("personal VAD", cascaded).
+        # Your own interruptions stop Nexa ~0.3 s later than an instant pause.
+        self.voice_first = voice_first
+        self.voice_first_s = voice_first_ms / 1000  # first check, this long after speech starts
+        self.voice_recheck_s = voice_recheck_ms / 1000  # unsure the first time: check once more
+        self.voice_other_max = voice_other_max  # below this score it is surely someone else
         self.barge_stats = BargeInStats()
         self._current: _Answer | None = None  # the committed answer being spoken
         self._barge: dict | None = None  # the barge-in in progress
@@ -586,6 +729,21 @@ class Orchestrator:
                 elif isinstance(event, TurnReopen):
                     await self._cancel_answer()
                 elif isinstance(event, TurnCommit):
+                    if event.reply and not event.text.strip() and self._current is None and not self.listen_only:
+                        await self._cancel_answer()
+                        self.ui.user_final("(not English)")
+                        self._set_state("thinking")
+                        answer = self._start_answer("", event.speech_end, event.final_ready,
+                                                    speculative=False, fixed=event.reply)
+                        answer.commit = event
+                        self._answer = None
+                        self._current = answer
+                        self._interrupted = False
+                        self.frontend.agent_active = True
+                        answer.gate.release()
+                        answer.future.add_done_callback(
+                            lambda _f, a=answer: loop.call_soon_threadsafe(inbox.put_nowait, _AnswerDone(a)))
+                        continue
                     if not event.text.strip():  # noise, a cough: nothing to answer
                         await self._cancel_answer()
                         self.frontend.resume_listening()
@@ -677,14 +835,15 @@ class Orchestrator:
 
     def _begin_barge(self, at: float) -> None:
         strict = self.canceller is not None and not self.canceller.warmed_up
+        gated = self._voice_gated()
         barge = {"start": at, "ended": None, "partial": "", "decided": False, "paused_at": None,
-                 "strict": strict}
+                 "strict": strict, "gated": gated}
         self._barge = barge
         started = self._events.get("playback_start")
         if started is not None and at - started < self.early_s:
             self.barge_stats.early += 1
-        self._mark("bargein_start", at=at, strict=strict)
-        if not strict:
+        self._mark("bargein_start", at=at, strict=strict, gated=gated)
+        if not strict and not gated:
             self._pause()
         self._loop.create_task(self._barge_timer(barge))
 
@@ -693,8 +852,39 @@ class Orchestrator:
         if not self.player.pause():
             self.barge_stats.deferred += 1  # a protected segment plays to its end first
 
+    def _voice_gated(self) -> bool:
+        """Pause only for the enrolled user's voice (Voice ID on, a profile, not enrolling)."""
+        voice_id = getattr(self.frontend, "voice_id", None)
+        return (self.voice_first and voice_id is not None and bool(getattr(voice_id, "enrolled", False))
+                and not getattr(self.frontend, "voice_id_paused", False)
+                and callable(getattr(self.frontend, "voice_check", None)))
+
+    async def _voice_gate(self, barge: dict) -> bool:
+        """Keep talking while it's checked whose voice this is. True: yours (pause now). False:
+        someone else (decided: resume), or the speech already ended (the transcript decides)."""
+        loop = asyncio.get_running_loop()
+        for last, after in ((False, self.voice_first_s), (True, self.voice_recheck_s)):
+            await asyncio.sleep(max(0.0, barge["start"] + after - time.perf_counter()))
+            if barge is not self._barge or barge["decided"] or barge["ended"] is not None:
+                return False
+            voice = await loop.run_in_executor(None, self.frontend.voice_check)
+            if barge is not self._barge or barge["decided"]:
+                return False
+            if voice is None or voice.ok:  # yours (or it can't tell: behave as without Voice ID)
+                self._mark("bargein_voice", ok=True, after=after, score=None if voice is None else voice.score)
+                return True
+            self._mark("bargein_voice", ok=False, after=after, score=voice.score)
+            if last or voice.score < self.voice_other_max:
+                self._decide("resume", "not your voice", barge["partial"])
+                return False
+        return False
+
     async def _barge_timer(self, barge: dict) -> None:
-        if barge["strict"]:  # echo canceller still converging: only pause for sustained speech
+        if barge["gated"]:  # Nexa keeps talking until the voice is known to be yours
+            if not await self._voice_gate(barge):
+                return
+            self._pause()
+        elif barge["strict"]:  # echo canceller still converging: only pause for sustained speech
             await asyncio.sleep(self.warmup_pause_s)
             if barge is not self._barge or barge["decided"] or barge["ended"] is not None:
                 return
@@ -757,9 +947,10 @@ class Orchestrator:
         return " ".join(self.worker.heard_text(self.player.played_samples).split()[-30:])
 
     def _start_answer(self, text: str, speech_end: float, final_ready: float, speculative: bool,
-                      unsure: tuple[str, ...] = ()) -> _Answer:
+                      unsure: tuple[str, ...] = (), fixed: str = "") -> _Answer:
         gate = AudioGate(self._out)
-        answer = _Answer(text, speech_end, final_ready, gate, speculative, time.perf_counter(), unsure=unsure)
+        answer = _Answer(text, speech_end, final_ready, gate, speculative, time.perf_counter(), unsure=unsure,
+                         fixed=fixed)
         # A5: tell the model which words were unsure (the system prompt says what to do with that)
         if unsure and self._unsure_in_row < self.repeat_max_in_row:
             answer.prompt_text = f"{text} [unsure words: {', '.join(unsure)}]"
@@ -844,7 +1035,7 @@ class Orchestrator:
         requested = time.perf_counter()
         context = self._request_context()
         self._mark("llm_request", at=requested, speculative=answer.speculative)
-        stream = self.llm.stream(messages)
+        stream = _FixedReply(answer.fixed) if answer.fixed else self.llm.stream(messages)
         answer.stream = stream
         self._stream = stream
         error = ""
@@ -887,7 +1078,7 @@ class Orchestrator:
                     self.worker.submit(clause)
             self._events["llm_done"] = time.perf_counter()
             self._mark("llm_done", at=self._events["llm_done"])
-            if not gate.discarded:
+            if not gate.discarded and not answer.fixed:
                 self.builder.calibrate(messages, stream.stats)
         except LLMError as error_:
             error = str(error_)
@@ -932,6 +1123,8 @@ class Orchestrator:
         if hasattr(self.frontend, "entity_context"):
             self.frontend.entity_context = heard  # did Nexa just ask for a number / email / ...?
         rate = getattr(self.player, "sample_rate", 24_000)
+        if answer.fixed:
+            return stats  # a notice, not part of the conversation: memory stays as it was
         if self._interrupted and self._barged and played < 0.3 * rate:
             answer.carry = True  # talked over before anything was heard: the next words continue it
             return stats

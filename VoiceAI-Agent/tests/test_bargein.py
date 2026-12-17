@@ -222,10 +222,27 @@ class UI:
     def turn_done(self, stats): ...
 
 
-def run_script(script, seconds: float):
+class VoiceFrontend(Frontend):
+    """A front-end with an enrolled voice: voice_check answers from `scores` (one per call)."""
+
+    def __init__(self, script, scores) -> None:
+        super().__init__(script)
+        self.voice_id = type("V", (), {"enrolled": True})()
+        self.voice_id_paused = False
+        self.scores, self.checks = list(scores), []
+
+    def voice_check(self, audio=None):
+        from voice.speaker_id import VoiceCheck
+
+        score = self.scores.pop(0) if self.scores else 0.0
+        self.checks.append((time.perf_counter(), score))
+        return VoiceCheck(score, score >= 0.4, 1.0, 0.4)
+
+
+def run_script(script, seconds: float, frontend=None):
     player = ClockPlayer()
     llm = LLM()
-    orch = Orchestrator(Frontend(script), llm, PromptBuilder("Be brief.", 4096, 200), Memory(), ToneTTS(), player,
+    orch = Orchestrator(frontend or Frontend(script), llm, PromptBuilder("Be brief.", 4096, 200), Memory(), ToneTTS(), player,
                         ui=UI(), bargein=True, backchannel_max_ms=500, vad_end_ms=200)
 
     async def go():
@@ -344,3 +361,77 @@ def test_half_duplex_headset_is_detected_from_the_levels() -> None:
         full.feed_reverse(rng.standard_normal(480).astype(np.float32) * (0.1 if playing else 0.0), 24_000)
         full.process(rng.standard_normal(320).astype(np.float32) * 0.01)
     assert not full.half_duplex
+
+
+# ---- Voice ID first: other people's speech never pauses the answer ---------------------------
+
+def voice(text_after: float, text: str):
+    return [(text_after, lambda t: SpeechEnd(t)), (0.0, lambda t: FinalText(text, t, 1.0, "w"))]
+
+
+def test_someone_else_talking_never_pauses_nexa() -> None:
+    script = ask("Tell me a story.") + [(1.0, lambda t: SpeechStart(t)), (0.3, lambda t: PartialText("So we"))] \
+        + voice(1.2, "So we are going to the market later.")
+    fe = VoiceFrontend(script, [0.05])
+    orch, llm, _ = run_script(script, 9, fe)
+    stats = orch.barge_stats
+    assert stats.pauses == 0 and stats.interrupts == 0 and stats.resumes == {"not your voice": 1}
+    assert len(fe.checks) == 1  # clearly someone else after the first check
+    assert len(orch.turns) == 1 and not orch.turns[0].interrupted and len(llm.requests) == 1
+
+
+def test_an_unsure_voice_is_checked_again_and_still_doesnt_pause() -> None:
+    script = ask("Tell me a story.") + [(1.0, lambda t: SpeechStart(t))] + voice(1.5, "I think we should go.")
+    fe = VoiceFrontend(script, [0.3, 0.35])
+    orch, _, _ = run_script(script, 9, fe)
+    assert orch.barge_stats.pauses == 0 and orch.barge_stats.resumes == {"not your voice": 1}
+    assert len(fe.checks) == 2
+
+
+def test_your_voice_pauses_after_the_check_and_interrupts() -> None:
+    script = ask("Tell me a story.") + [(1.2, lambda t: SpeechStart(t)), (0.3, lambda t: PartialText("What is the"))] \
+        + voice(0.9, "What is the capital of France?") + [
+        (0.0, lambda t: SoftEnd("What is the capital of France?", t, t, True, True, 0.99)),
+        (0.5, lambda t: TurnCommit("What is the capital of France?", t, t, t))]
+    fe = VoiceFrontend(script, [0.6, 0.6, 0.6])
+    orch, _, _ = run_script(script, 12, fe)
+    assert orch.barge_stats.pauses == 1 and orch.barge_stats.interrupts == 1
+    assert orch.turns[0].interrupted and orch.turns[1].user_text == "What is the capital of France?"
+
+
+def test_a_quick_stop_from_you_still_interrupts() -> None:
+    from voice.speaker_id import VoiceCheck
+
+    you = VoiceCheck(0.6, True, 0.3, 0.4)
+    script = ask("Tell me a story.") + [(1.0, lambda t: SpeechStart(t)), (0.35, lambda t: SpeechEnd(t)),
+                                        (0.0, lambda t: FinalText("Stop.", t, 1.0, "w", you))]
+    fe = VoiceFrontend(script, [])
+    orch, _, _ = run_script(script, 8, fe)
+    assert orch.barge_stats.interrupts == 1 and fe.checks == []  # decided on the transcript
+
+
+def test_without_a_voice_profile_any_speech_still_pauses_at_once() -> None:
+    script = ask("Tell me a story.") + [(1.0, lambda t: SpeechStart(t))] + voice(0.4, "Yeah.")
+    fe = VoiceFrontend(script, [])
+    fe.voice_id.enrolled = False
+    orch, _, _ = run_script(script, 8, fe)
+    assert orch.barge_stats.pauses == 1
+
+
+# ---- your voice, no English words: a fixed notice instead of silence ---------------------------
+
+def test_a_not_english_notice_is_spoken_without_the_model_and_kept_out_of_memory() -> None:
+    script = [(0.0, lambda t: SpeechStart(t)), (0.5, lambda t: SpeechEnd(t)),
+              (0.0, lambda t: SoftEnd("", t, t, False)),
+              (0.7, lambda t: TurnCommit("", t, t, t, reply="Sorry, I only understand English."))]
+    orch, llm, _player = run_script(script, 4)
+    assert llm.requests == []  # said as is: no model call
+    assert len(orch.turns) == 1 and orch.turns[0].answer == "Sorry, I only understand English."
+    assert orch.memory.turns == []  # a notice, not part of the conversation
+
+
+def test_an_empty_turn_without_a_notice_is_still_ignored() -> None:
+    script = [(0.0, lambda t: SpeechStart(t)), (0.5, lambda t: SpeechEnd(t)),
+              (0.0, lambda t: SoftEnd("", t, t, False)), (0.7, lambda t: TurnCommit("", t, t, t))]
+    orch, llm, _player = run_script(script, 3)
+    assert llm.requests == [] and orch.turns == []

@@ -69,6 +69,7 @@ class TurnCommit:
     at: float
     reason: str = ""  # why the turn ended when it did (smart turn / entity mode / max wait)
     unsure: tuple[str, ...] = ()  # see SoftEnd
+    reply: str = ""  # say this instead of asking the model (your voice, but no English words)
 
 
 @dataclass(frozen=True)

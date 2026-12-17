@@ -96,14 +96,14 @@ def test_enrollment_needs_enough_clips_and_speech_and_skips_short_ones(tmp_path)
 
 # ---- the front-end ignores other people -----------------------------------------------------
 
-def run_frontend(voice_id, paused: bool = False):
+def run_frontend(voice_id, paused: bool = False, min_speech_ms: int = 350):
     events, ignored, tapped = [], [], []
     mic = VirtualMic()
     mic.say(np.concatenate([silence(0.5), load_speech(), silence(1.5)]))
     mic.limit_s = 5.0
     frontend = AudioFrontEnd(mic, SileroVAD(), FakeSTT(["what time is it"]), emit=events.append,
                              join_window_ms=700, on_ignored=lambda text, why: ignored.append(why),
-                             voice_id=voice_id)
+                             voice_id=voice_id, min_speech_ms=min_speech_ms)
     frontend.voice_id_paused = paused
     frontend.audio_tap = lambda audio, text: tapped.append((len(audio), text))
     thread = threading.Thread(target=frontend._run, daemon=True)
@@ -134,6 +134,37 @@ def test_while_enrolling_everyone_passes(tmp_path) -> None:
     embedder = FakeEmbedder(OTHER)
     events, ignored, _ = run_frontend(enrolled(tmp_path, embedder), paused=True)
     assert "TurnCommit" in kinds(events) and not ignored and embedder.calls == 0
+
+
+# A word shorter than min_speech_ms ("Hello?", live 0.25-0.35 s): the test speech counts as
+# "short" with min_speech_ms set above its length.
+SHORT = 60_000
+
+
+def test_a_short_word_in_your_voice_is_answered(tmp_path) -> None:
+    events, ignored, _ = run_frontend(enrolled(tmp_path, FakeEmbedder(YOU)), min_speech_ms=SHORT)
+    assert kinds(events)[-1] == "TurnCommit" and not ignored
+    final = next(e for e in events if isinstance(e, FinalText))
+    assert final.voice is not None and final.voice.ok  # barge-in sees it is you too
+
+
+def test_a_short_word_from_someone_else_is_ignored(tmp_path) -> None:
+    events, ignored, _ = run_frontend(enrolled(tmp_path, FakeEmbedder(OTHER)), min_speech_ms=SHORT)
+    assert "TurnCommit" not in kinds(events) and ignored == ["too short (" + ignored[0].split("(")[1]]
+    final = next(e for e in events if isinstance(e, FinalText))
+    assert final.voice is not None and not final.voice.ok  # barge-in resumes: not your voice
+
+
+def test_a_short_word_needs_the_stricter_short_word_bar(tmp_path) -> None:
+    unsure = np.array([0.42, (1 - 0.42 ** 2) ** 0.5, 0.0], dtype=np.float32)  # 0.42: passes 0.40, not 0.45
+    events, ignored, _ = run_frontend(enrolled(tmp_path, FakeEmbedder(unsure), short_threshold=0.40),
+                                      min_speech_ms=SHORT)
+    assert "TurnCommit" not in kinds(events) and ignored[0].startswith("too short")
+
+
+def test_without_a_profile_a_short_word_is_still_noise(tmp_path) -> None:
+    events, ignored, _ = run_frontend(VoiceID(FakeEmbedder(YOU), tmp_path / "none.json"), min_speech_ms=SHORT)
+    assert "TurnCommit" not in kinds(events) and ignored[0].startswith("too short")
 
 
 def test_a_failing_voice_check_lets_the_turn_through(tmp_path) -> None:
@@ -210,3 +241,225 @@ def test_settings_point_at_a_git_ignored_profile() -> None:
     ignore = (Path(__file__).parents[1] / ".gitignore").read_text(encoding="utf-8")
     assert "config/voice_profile.json" in ignore
     _ = (wave, SpeechEnd, SpeechStart, TurnCommit)  # imported for readers of the scripts above
+
+
+# ---- who spoke when: a turn split by voice (VoiceID.split / AudioFrontEnd.voice_turn) ---------
+
+class MixEmbedder:
+    """Audio at amplitude 0.1 is you, 0.3 someone else. A window with both scores in between,
+    by share (as measured: 0.56 you, 0.29 them -> 0.41 for a window across the change)."""
+
+    name = "fake-model"
+
+    def embed(self, audio):
+        a = np.abs(np.asarray(audio))
+        me, other = float(np.sum(np.isclose(a, 0.1))), float(np.sum(np.isclose(a, 0.3)))
+        score = (me * 0.9 + other * 0.1) / max(1.0, me + other)  # cosine with YOU
+        return np.array([score, np.sqrt(1 - score ** 2), 0.0], dtype=np.float32)
+
+
+def speech(*parts):  # ("me" | "other" | "-", seconds), ...
+    level = {"me": 0.1, "other": 0.3, "-": 0.0}
+    return np.concatenate([np.full(int(s * 16_000), level[who], dtype=np.float32) for who, s in parts])
+
+
+def test_split_finds_who_spoke_when(tmp_path) -> None:
+    voice_id = enrolled(tmp_path, MixEmbedder())
+    only_you = voice_id.split(speech(("me", 3.0)))
+    assert only_you.mine == 3.0 and only_you.other == 0 and only_you.keep is None
+    only_them = voice_id.split(speech(("other", 3.0)))
+    assert only_them.mine == 0 and only_them.other == 3.0
+    mixed = voice_id.split(speech(("me", 2.0), ("other", 3.0)))
+    assert mixed.mixed and 1.5 <= mixed.mine <= 2.0 and mixed.other >= 2.5
+    assert np.all(mixed.keep[: 24_000] == 0.1) and np.all(mixed.keep[-24_000:] == 0.0)  # they're silenced
+    assert voice_id.split(speech(("me", 0.5))) is None  # too short: the whole-turn check decides
+
+
+class OneEngine:
+    def __init__(self, text: str) -> None:
+        self.text, self.calls = text, []
+
+    def transcribe(self, audio):
+        self.calls.append(audio)
+        return self.text
+
+
+def front(tmp_path, engine_text="Hello, can you hear me?"):
+    fe = AudioFrontEnd.__new__(AudioFrontEnd)
+    fe.voice_id = enrolled(tmp_path, MixEmbedder(), threshold=0.45)
+    fe.voice_id_paused = False
+    fe.split_threshold, fe.split_min_mine_s = 0.42, 1.0
+    fe.stt = type("S", (), {"final_engine": OneEngine(engine_text)})()
+    return fe
+
+
+def test_your_question_with_a_friend_talking_after_it_is_kept_without_their_words(tmp_path) -> None:
+    fe = front(tmp_path)
+    verdict, split, text = fe.voice_turn(speech(("me", 1.5), ("other", 3.0)), "Hello, can you hear me? Hello, Ninal Kagaro.")
+    assert verdict.ok and split.mixed and text == "Hello, can you hear me?"
+    assert len(fe.stt.final_engine.calls) == 1
+
+
+def test_a_friend_alone_is_ignored_and_your_turn_alone_is_not_retranscribed(tmp_path) -> None:
+    fe = front(tmp_path)
+    verdict, _, text = fe.voice_turn(speech(("other", 3.0)), "So we are going.")
+    assert not verdict.ok and text is None
+    verdict, _, text = fe.voice_turn(speech(("me", 3.0)), "Tell me a story.")
+    assert verdict.ok and text is None and fe.stt.final_engine.calls == []
+
+
+def test_a_stray_half_second_that_looks_like_you_does_not_let_a_friend_through(tmp_path) -> None:
+    fe = front(tmp_path)
+    verdict, split, _ = fe.voice_turn(speech(("other", 2.0), ("me", 0.5), ("other", 2.0)), "blah")
+    assert split.mine < 1.0 and not verdict.ok
+
+
+def test_nothing_left_after_cutting_keeps_the_turn_only_if_it_was_mostly_you(tmp_path) -> None:
+    fe = front(tmp_path, engine_text="")
+    verdict, _, text = fe.voice_turn(speech(("me", 3.0), ("other", 1.0)), "In the video, can you make it?")
+    assert verdict.ok and text is None  # the original transcript stays
+    verdict, _, _ = fe.voice_turn(speech(("me", 1.0), ("other", 3.0)), "whatever")
+    assert not verdict.ok
+
+
+class EdgeEmbedder:
+    """Closer to the live headset: you are loud (0.3) and score ~0.51 only on a window that's
+    all you; a window half you scores 0.31 (live 14:49: 0.45-0.51 core, 0.31 at the edges).
+    A friend across the room is quiet (0.03) and scores 0.1. Quiet audio at 0.031 is noise
+    that happens to score like you (live 14:48: one 0.47 window at -57 dB)."""
+
+    name = "fake-model"
+
+    def embed(self, audio):
+        a = np.abs(np.asarray(audio))
+        share = float(np.mean(np.isclose(a, 0.3) | np.isclose(a, 0.031)))
+        score = 0.51 if share >= 0.9 else 0.45 if share >= 0.6 else 0.31 if share >= 0.4 else 0.1
+        return np.array([score, np.sqrt(1 - score ** 2), 0.0], dtype=np.float32)
+
+
+def parts(*segments):  # ("me" loud | "friend" quiet | "odd" quiet but scores like you | "-", seconds)
+    level = {"me": 0.3, "friend": 0.03, "odd": 0.031, "-": 0.0}
+    return np.concatenate([np.full(int(s * 16_000), level[w], dtype=np.float32) for w, s in segments])
+
+
+def test_the_edges_of_your_words_count_as_yours(tmp_path) -> None:
+    voice_id = enrolled(tmp_path, EdgeEmbedder())
+    split = voice_id.split(parts(("friend", 2.0), ("me", 1.5), ("-", 1.0)))
+    assert split.mine == 1.5 and split.labels[3] == "other"  # your 1.5 s, not only its middle 0.5 s
+    assert np.all(split.keep[32_000:56_000] == 0.3) and np.all(split.keep[:24_000] == 0.0)
+    fe = front(tmp_path)
+    fe.voice_id = voice_id
+    verdict, _, text = fe.voice_turn(parts(("friend", 2.0), ("me", 1.5), ("-", 1.0)), "Yeah isn't it what can you do")
+    assert verdict.ok and text == "Hello, can you hear me?"  # answered, re-read without the friend
+
+
+def test_a_quiet_stretch_that_scores_like_you_does_not_grow(tmp_path) -> None:
+    voice_id = enrolled(tmp_path, EdgeEmbedder())
+    split = voice_id.split(parts(("me", 1.0), ("friend", 2.0), ("odd", 1.5), ("friend", 2.0)))
+    odd = split.labels[6:9]
+    assert odd.count("me") <= 1  # only its middle, as before: too little to answer a friend's turn
+
+
+# ---- a friend's words, then yours right after: two turns, not one -----------------------------
+
+class LoudIsYou:
+    """You are loud (at the mic), the friend quiet: judged by the loudest sample."""
+
+    name = "fake-model"
+
+    def __init__(self, loud: float) -> None:
+        self.loud = loud
+
+    def embed(self, audio):
+        vector = YOU if np.max(np.abs(audio), initial=0.0) >= self.loud else OTHER
+        return vector / np.linalg.norm(vector)
+
+
+class KeepingSTT(FakeSTT):
+    """FakeSTT that keeps the utterance audio (pre-roll, blocks, the gap), like StreamingSTT."""
+
+    def start(self, pre_roll=None):
+        super().start(pre_roll)
+        self.kept = [] if pre_roll is None else [np.asarray(pre_roll)]
+
+    def resume(self, gap=None):
+        super().resume(gap)
+        if gap is not None:
+            self.kept.append(np.asarray(gap))
+
+    def feed(self, block):
+        super().feed(block)
+        self.kept.append(np.asarray(block))
+
+    def audio(self):
+        return np.concatenate(self.kept) if self.kept else np.zeros(0, dtype=np.float32)
+
+
+def run_two_segments(tmp_path, first_scale: float, second_scale: float):
+    speech = load_speech()
+    peak = float(np.max(np.abs(speech)))
+    audio = np.concatenate([silence(0.5), speech * first_scale, silence(0.2), speech * second_scale,
+                            silence(1.5)])
+    mic = VirtualMic()
+    mic.say(audio)
+    mic.limit_s = len(audio) / 16_000
+    events, ignored = [], []
+    stt = KeepingSTT(["what can you do"])
+    voice_id = enrolled(tmp_path, LoudIsYou(0.35 * peak))
+    frontend = AudioFrontEnd(mic, SileroVAD(), stt, emit=events.append, join_window_ms=700,
+                             on_ignored=lambda text, why: ignored.append(why), voice_id=voice_id)
+    thread = threading.Thread(target=frontend._run, daemon=True)
+    thread.start()
+    while mic.samples / 16_000 < mic.limit_s:
+        threading.Event().wait(0.01)
+    frontend._stop.set()
+    thread.join(2)
+    return kinds(events), ignored, stt.calls
+
+
+def test_your_words_right_after_a_friend_are_a_new_turn(tmp_path) -> None:
+    names, ignored, calls = run_two_segments(tmp_path, 0.3, 1.0)
+    assert calls == ["start", "finish", "start", "finish"]  # not glued: start again, no resume
+    assert "TurnReopen" not in names and names.count("TurnCommit") == 1
+    assert ignored == ["not your voice (0.10)"]  # the friend's part
+
+
+def test_your_own_short_pause_still_joins_one_turn(tmp_path) -> None:
+    names, ignored, calls = run_two_segments(tmp_path, 1.0, 1.0)
+    assert calls == ["start", "finish", "resume", "finish"] and not ignored
+    assert "TurnReopen" in names and names.count("TurnCommit") == 1
+
+
+# ---- your voice, but no English words (Urdu): the notice -------------------------------------
+
+def run_no_words(tmp_path, embedder, reply="Sorry, I only understand English.", times=1):
+    speech = load_speech()
+    mic = VirtualMic()
+    for _ in range(times):
+        mic.say(np.concatenate([silence(0.5), speech, silence(1.5)]))
+    mic.limit_s = times * (len(speech) / 16_000 + 2.0) + 1.0
+    events, ignored = [], []
+    frontend = AudioFrontEnd(mic, SileroVAD(), KeepingSTT([""]), emit=events.append, join_window_ms=700,
+                             on_ignored=lambda text, why: ignored.append(why),
+                             voice_id=enrolled(tmp_path, embedder), bargein=True)  # keeps listening
+    frontend.not_english_reply, frontend.not_english_min_s = reply, 1.0
+    thread = threading.Thread(target=frontend._run, daemon=True)
+    thread.start()
+    while mic.samples / 16_000 < mic.limit_s:
+        threading.Event().wait(0.01)
+    frontend._stop.set()
+    thread.join(2)
+    return [e for e in events if isinstance(e, TurnCommit)], ignored
+
+
+def test_your_voice_with_no_english_words_gets_the_notice_once(tmp_path) -> None:
+    commits, ignored = run_no_words(tmp_path, FakeEmbedder(YOU), times=2)
+    assert len(commits) == 1 and commits[0].text == "" and commits[0].reply.startswith("Sorry")
+    assert ignored == ["no words recognised"]  # the second time, within 30 s: silent
+
+
+def test_someone_else_with_no_words_and_the_notice_off_stay_silent(tmp_path) -> None:
+    commits, ignored = run_no_words(tmp_path, FakeEmbedder(OTHER))
+    assert commits == [] and ignored == ["no words recognised"]
+    commits, ignored = run_no_words(tmp_path, FakeEmbedder(YOU), reply="")
+    assert commits == [] and ignored == ["no words recognised"]

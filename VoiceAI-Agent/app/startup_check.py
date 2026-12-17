@@ -209,6 +209,79 @@ def pick_earbuds(known: list[Endpoint], default_output: str | None, bluetooth: l
     return next((e for e in found if e.name == default_output), found[0] if found else None)
 
 
+def is_virtual(endpoint: Endpoint) -> bool:
+    """A virtual device (VB-CABLE: driver ROOT), not something you can hear."""
+    name = endpoint.name.lower()
+    return endpoint.enumerator.upper() == "ROOT" or "vb-audio" in name or "virtual" in name
+
+
+def pick_speaker(known: list[Endpoint], bluetooth: list[str], handsfree: list[str]) -> Endpoint | None:
+    """The speaker to fall back to: earbuds, else wired headphones, else speakers, else any real
+    output (a monitor's HDMI audio). Never the virtual cable or a hands-free (call) endpoint."""
+    earbuds = bluetooth_headphones(known, bluetooth, handsfree)
+    if earbuds:
+        return earbuds[0]
+    real = [e for e in known if e.direction == "output" and not is_virtual(e) and e.enumerator not in bluetooth]
+
+    def rank(e: Endpoint) -> tuple[bool, bool]:
+        name = e.name.lower()
+        return ("headphone" not in name and "headset" not in name, "speaker" not in name)
+
+    return min(real, key=rank) if real else None
+
+
+class SpeakerWatchdog:
+    """While Nexa runs (phone mic): earbuds that connect become the speaker; when they
+    disconnect, or Windows falls back to the virtual cable (silent: nobody hears Nexa), the best
+    real speaker is used (wired headphones first). The audio manager follows the Windows default
+    within 2 s, so no restart is needed. A speaker you pick yourself is left alone, unless it is
+    the cable."""
+
+    def __init__(self, log: Callable[[str], None], bluetooth: list[str], handsfree: list[str],
+                 every_s: float = 2.0, *, endpoints_fn: Callable[[], list[Endpoint]] = endpoints,
+                 default_fn: Callable[[str], str | None] = default_device_name,
+                 set_default: Callable[[str], bool] = set_default_device) -> None:
+        self.log, self.bluetooth, self.handsfree, self.every_s = log, list(bluetooth), list(handsfree), every_s
+        self.endpoints_fn, self.default_fn, self.set_default = endpoints_fn, default_fn, set_default
+        self._seen: set[str] | None = None  # earbuds connected at the last check (None: first check)
+        self._stop = threading.Event()
+
+    def _switch(self, target: Endpoint, default: str | None, why: str) -> None:
+        if target.name != default and self.set_default(target.id):
+            self.log(f"[audio] {why}: switching the speaker to {target.name}")
+
+    def check_once(self) -> None:
+        known = self.endpoints_fn()
+        if not known:
+            return  # Windows didn't answer: try again next time
+        default = self.default_fn("output")
+        earbuds = bluetooth_headphones(known, self.bluetooth, self.handsfree)
+        ids = {e.id for e in earbuds}
+        first, seen, self._seen = self._seen is None, self._seen or set(), ids
+        new = [e for e in earbuds if e.id not in seen]
+        if new and not first:
+            self._switch(new[0], default, "Earbuds connected")
+            return
+        current = next((e for e in known if e.direction == "output" and e.name == default), None)
+        if (seen - ids and not first) or current is None or is_virtual(current):
+            target = pick_speaker(known, self.bluetooth, self.handsfree)
+            if target is not None:
+                self._switch(target, default, "Earbuds disconnected" if seen - ids else "No speaker you can hear")
+
+    def start(self) -> None:
+        def run() -> None:
+            while not self._stop.wait(self.every_s):
+                try:
+                    self.check_once()
+                except Exception as error:  # noqa: BLE001 - never let this end the agent
+                    self.log(f"[audio] speaker check failed: {error}")
+
+        threading.Thread(target=run, name="speaker-watchdog", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
 # -- the check -------------------------------------------------------------------------------------
 
 class StartupCheck:
@@ -281,6 +354,20 @@ class StartupCheck:
             target = pick_earbuds(self.endpoints_fn(), default, settings.bluetooth_enumerators,
                                   settings.bluetooth_handsfree_enumerators)
             if target is None:
+                if settings.phone_mic and getattr(settings, "follow_earbuds", False):
+                    # no earbuds: wired headphones / speakers now, earbuds once they connect
+                    fallback = pick_speaker(self.endpoints_fn(), settings.bluetooth_enumerators,
+                                            settings.bluetooth_handsfree_enumerators)
+                    if fallback is not None:
+                        if default != fallback.name:
+                            current = next((e for e in self.endpoints_fn()
+                                            if e.direction == "output" and e.name == default), None)
+                            if current is None or is_virtual(current):
+                                self.set_default(fallback.id)
+                                default = fallback.name
+                        self._show("earbuds", "done", f"no earbuds, using {default} "
+                                                      "(earbuds are used as soon as you connect them)")
+                        return True
                 if not settings.phone_mic:  # earbuds are optional: use whatever speaker works
                     speaker = self.player.device.label if self.player.is_open and self.player.device else "none"
                     self._show("earbuds", "done", f"no earbuds, using {speaker}")

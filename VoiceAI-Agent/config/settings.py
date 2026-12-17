@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     phone_mic: bool = False
     phone_mic_device: str = "CABLE Output"  # the virtual cable's recording side
     phone_mic_app: Path = Path(r"C:\Program Files\AndroidMic\android-mic.exe")
+    # With the phone mic, while Nexa runs: earbuds that connect become the speaker, and when they
+    # disconnect (or Windows picks the virtual cable) wired headphones / speakers take over.
+    follow_earbuds: bool = True
     # Desktop app: before the first answer, check the phone mic is streaming (phone_mic), the
     # earbuds are the speaker, and you can be heard ("Say something").
     startup_check: bool = True

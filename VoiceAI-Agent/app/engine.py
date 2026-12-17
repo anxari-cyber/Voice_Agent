@@ -83,7 +83,7 @@ def build_engine(
     # Devices are chosen automatically (the Windows default, probed before use) and watched for
     # hot-plug. With no mic yet, the agent still starts and picks one up when it's connected.
     progress("devices", "active", "")
-    mic_override, phone_watchdog = settings.mic_device, None
+    mic_override, phone_watchdog, speaker_watchdog = settings.mic_device, None, None
     if settings.phone_mic:  # phone as mic: only the virtual cable, never the earbuds' mic
         mic_override = settings.phone_mic_device
         from app.startup_check import PhoneMicApp, PhoneMicWatchdog
@@ -95,6 +95,11 @@ def build_engine(
         except OSError as error:
             log(f"[audio] Could not start the AndroidMic PC app: {error}")
         phone_watchdog = PhoneMicWatchdog(phone_app, log)
+        if settings.follow_earbuds:
+            from app.startup_check import SpeakerWatchdog
+
+            speaker_watchdog = SpeakerWatchdog(log, settings.bluetooth_enumerators,
+                                               settings.bluetooth_handsfree_enumerators)
     mic = MicStream()
     player = Player(sample_rate=24_000)
     audio = AudioManager(mic, player, mic_override=mic_override,
@@ -213,5 +218,7 @@ def build_engine(
     audio.start_monitor()
     if phone_watchdog is not None:  # the phone dropped off while talking: be ready for it again
         phone_watchdog.start()
+    if speaker_watchdog is not None:  # earbuds in/out while talking: switch the speaker, no restart
+        speaker_watchdog.start()
     return Engine(settings, orchestrator, frontend, audio, mic, player, tts, latency,
                   time.perf_counter() - started, voice_id)

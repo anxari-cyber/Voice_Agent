@@ -10,9 +10,11 @@ from app.startup_check import (
     EARBUDS_LINE,
     PhoneMicApp,
     PhoneMicWatchdog,
+    SpeakerWatchdog,
     StartupCheck,
     bluetooth_headphones,
     pick_earbuds,
+    pick_speaker,
     set_config_ip,
     socket_state,
 )
@@ -266,3 +268,80 @@ def test_watchdog_says_when_the_phone_drops_off_and_comes_back() -> None:
         dog.check_once()
     assert "disconnected" in logs[0] and "Connect again" in logs[0]
     assert logs[1] == "[audio] Phone microphone connected."
+
+
+# ---- earbuds in / out while Nexa runs (SpeakerWatchdog) --------------------------------------
+
+WIRED = Endpoint("Headphones (High Definition Audio Device)", "output", "HDAUDIO", "jack", "{0.0.0.00000000}.{jack}")
+
+
+def watchdog(world: World):
+    notices: list[str] = []
+    dog = SpeakerWatchdog(notices.append, BT, HF, endpoints_fn=lambda: world.known,
+                          default_fn=lambda d: world.default, set_default=world.set_default)
+    return dog, notices
+
+
+def test_fallback_speaker_is_earbuds_then_wired_headphones_never_the_cable() -> None:
+    assert pick_speaker([CABLE_IN, MONITOR, WIRED, GRAVITY, GRAVITY_CALL], BT, HF) == GRAVITY
+    assert pick_speaker([CABLE_IN, MONITOR, WIRED, GRAVITY_CALL], BT, HF) == WIRED
+    assert pick_speaker([CABLE_IN, MONITOR], BT, HF) == MONITOR
+    assert pick_speaker([CABLE_IN], BT, HF) is None
+
+
+def test_earbuds_that_connect_while_talking_become_the_speaker() -> None:
+    player = FakePlayer(WIRED.name)
+    world = World([WIRED, CABLE_IN], WIRED.name, player)
+    dog, notices = watchdog(world)
+    dog.check_once()  # wired headphones, no earbuds: nothing to do
+    assert world.set_calls == []
+    world.known += [GRAVITY, GRAVITY_CALL]  # Windows keeps the wired headphones as default
+    dog.check_once()
+    assert world.default == GRAVITY.name and "Earbuds connected" in notices[-1]
+
+
+def test_earbuds_that_disconnect_hand_over_to_wired_headphones_not_the_cable() -> None:
+    player = FakePlayer(GRAVITY.name)
+    world = World([GRAVITY, WIRED, MONITOR, CABLE_IN], GRAVITY.name, player)
+    dog, notices = watchdog(world)
+    dog.check_once()
+    world.known.remove(GRAVITY)
+    world.default = CABLE_IN.name  # Windows fell back to the virtual cable: silent
+    dog.check_once()
+    assert world.default == WIRED.name and "Earbuds disconnected" in notices[-1]
+
+
+def test_earbuds_that_disconnect_prefer_wired_headphones_over_the_monitor() -> None:
+    player = FakePlayer(GRAVITY.name)
+    world = World([GRAVITY, MONITOR, WIRED], GRAVITY.name, player)
+    dog, _ = watchdog(world)
+    dog.check_once()
+    world.known.remove(GRAVITY)
+    world.default = MONITOR.name
+    dog.check_once()
+    assert world.default == WIRED.name
+
+
+def test_a_speaker_you_pick_yourself_is_left_alone_unless_it_is_the_cable() -> None:
+    player = FakePlayer(GRAVITY.name)
+    world = World([GRAVITY, WIRED, CABLE_IN], GRAVITY.name, player)
+    dog, _ = watchdog(world)
+    dog.check_once()
+    world.default = WIRED.name  # you switched to the wired headphones in Windows
+    dog.check_once()
+    dog.check_once()
+    assert world.default == WIRED.name and world.set_calls == []
+    world.default = CABLE_IN.name
+    dog.check_once()
+    assert world.default == GRAVITY.name  # the cable is never a speaker
+
+
+def test_with_follow_earbuds_no_earbuds_doesnt_block_the_start() -> None:
+    cfg = settings()
+    cfg.follow_earbuds = True
+    player = FakePlayer(CABLE_IN.name)
+    world = World([WIRED, CABLE_IN], CABLE_IN.name, player)
+    c, steps, _, _ = check(FakeMic(), player, world, cfg=cfg)
+    assert c.earbuds()
+    assert world.default == WIRED.name  # off the cable
+    assert steps[-1][:2] == ("earbuds", "done") and WIRED.name in steps[-1][2]

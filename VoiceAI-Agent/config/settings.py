@@ -121,9 +121,10 @@ class Settings(BaseSettings):
     voice_id: bool = True
     voice_id_model: Path = Path("models/speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
     voice_id_profile: Path = Path("config/voice_profile.json")  # your voice (git-ignored)
-    voice_id_threshold: float = 0.25  # cosine similarity needed (offline: you >= 0.22, others <= 0.19)
+    voice_id_threshold: float = 0.45  # cosine similarity needed (live 2026-12-17, enrolled on the phone mic:
+    # you 0.56-0.95, a friend next to you <= 0.39; at 0.25 the friend got answers)
     voice_id_short_s: float = 1.0  # turns with less speech than this ("Stop.") ...
-    voice_id_short_threshold: float = 0.25  # ... need this much (live 2026-12-15: you >= 0.30, others <= 0.23)
+    voice_id_short_threshold: float = 0.40  # ... need this much (live 2026-12-17: you >= 0.56, others <= 0.25)
 
     # Listen test: only show (and save) what speech recognition heard, no answers.
     listen_dir: Path = Path("logs/listen")

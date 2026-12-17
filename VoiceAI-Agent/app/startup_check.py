@@ -61,6 +61,23 @@ def set_config_ip(config: Path, ip: str) -> bool:
     return True
 
 
+def socket_state(listening: str | None, connected: bool, current_ip: str | None) -> str:
+    """'connected' | 'listening' | 'stuck' from the PC app's sockets.
+
+    Listening on an address this PC no longer has counts as stuck: when Wi-Fi reconnects with a
+    new address the app keeps its old socket, and the phone can't reach it (seen 2026-12-16:
+    listening on 10.0.11.62 while Wi-Fi had 10.0.11.52).
+    """
+    if connected:
+        return "connected"
+    if not listening:
+        return "stuck"
+    ip = listening.rsplit(":", 1)[0]
+    if current_ip and ip not in ("0.0.0.0", current_ip):
+        return "stuck"
+    return "listening"
+
+
 class PhoneMicApp:
     """The AndroidMic PC app: receives the phone's audio over Wi-Fi and plays it into VB-CABLE.
 
@@ -104,12 +121,13 @@ class PhoneMicApp:
         return listening, connected
 
     def state(self) -> str:
-        """'missing' | 'stopped' | 'listening' | 'connected' | 'stuck' (running, not listening)."""
+        """'missing' | 'stopped' | 'listening' | 'connected' | 'stuck' (running, not listening
+        where the phone can reach it)."""
         process = self.process()
         if process is None:
             return "stopped" if self.path.is_file() else "missing"
         listening, connected = self._sockets(process)
-        return "connected" if connected else "listening" if listening else "stuck"
+        return socket_state(listening, connected, self.ip_fn())
 
     def address(self) -> str | None:
         process = self.process()

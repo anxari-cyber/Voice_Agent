@@ -14,6 +14,7 @@ from app.startup_check import (
     bluetooth_headphones,
     pick_earbuds,
     set_config_ip,
+    socket_state,
 )
 from voice.audio_devices import AudioDevice
 from voice.windows_audio import Endpoint
@@ -235,6 +236,16 @@ def test_a_listening_or_connected_app_is_left_alone() -> None:
         app = ScriptedApp([state], now)
         app.ensure()
         assert app.actions == []
+
+
+def test_listening_on_an_old_wifi_address_counts_as_stuck() -> None:
+    # Wi-Fi reconnected with a new address: the old socket can't be reached by the phone
+    assert socket_state("192.168.1.62:54345", False, "192.168.1.52") == "stuck"
+    assert socket_state("192.168.1.52:54345", False, "192.168.1.52") == "listening"
+    assert socket_state("0.0.0.0:54345", False, "192.168.1.52") == "listening"
+    assert socket_state("192.168.1.62:54345", False, None) == "listening"  # no network: leave it
+    assert socket_state(None, False, "192.168.1.52") == "stuck"
+    assert socket_state(None, True, "192.168.1.52") == "connected"
 
 
 def test_config_ip_follows_the_current_wifi_address(tmp_path) -> None:
